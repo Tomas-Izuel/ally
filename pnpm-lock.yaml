@@ -10,19 +10,31 @@ importers:
 
   apps/api:
     dependencies:
+      '@ally/auth':
+        specifier: workspace:*
+        version: link:../../packages/auth
       hono:
         specifier: ^4.12.30
         version: 4.12.30
     devDependencies:
+      '@ally/db':
+        specifier: workspace:*
+        version: link:../../packages/db
       '@types/bun':
         specifier: ^1.3.14
         version: 1.3.14
+      better-auth:
+        specifier: ^1.6.23
+        version: 1.6.23(drizzle-kit@0.31.10)(drizzle-orm@0.45.2(bun-types@1.3.14)(kysely@0.29.3)(postgres@3.4.9))
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
 
   packages/auth:
     dependencies:
+      '@ally/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@ally/db':
         specifier: workspace:*
         version: link:../db

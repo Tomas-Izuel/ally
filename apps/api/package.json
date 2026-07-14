@@ -9,10 +9,13 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@ally/auth": "workspace:*",
     "hono": "^4.12.30"
   },
   "devDependencies": {
+    "@ally/db": "workspace:*",
     "@types/bun": "^1.3.14",
+    "better-auth": "^1.6.23",
     "typescript": "^7.0.2"
   }
 }

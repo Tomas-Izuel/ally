@@ -1,8 +1,9 @@
 # ally — AUTH (API-side): development log (backend)
 
 > Escrito por `backend-engineer`. Consume `00-architecture.md` (Rev 2) y `01-tasks.md`.
-> **Este log cubre T1, T2, T3, T4, T5 y T6.** Detenido a propósito antes de T7 por instrucción explícita —
-> pendiente de revisión humana antes de continuar la cadena (montaje en Hono, middleware, guard, `/me`).
+> **Este log cubre T1, T2, T3, T4, T5, T6 (+ su follow-up de anti-deriva, Opción A) y T7.** Detenido a
+> propósito antes de T8 por instrucción explícita — pendiente de revisión humana antes del guard
+> `requireAuth` y `GET /me`, última tarea de la cadena.
 
 ---
 
@@ -858,22 +859,291 @@ bun test             # 1 pass (sin cambios, no tocado en T6)
 `src/middleware/session.ts`, sin `require-auth.ts`, sin `/me`). No se tocó `packages/auth` ni
 `packages/db`. No se tocó `apps/web`/`apps/landing`.
 
+## T6 (follow-up) — Anti-deriva resuelto: Opción A
+
+**Qué:** cierra el bloqueo que T6 dejó señalado explícitamente ("Anti-deriva: el punto que no
+implementé..." arriba). Instrucción humana confirmada: implementar **Opción A** — el type-level
+assertion vive en `packages/auth` (que ya depende de `better-auth` y ahora también de
+`@ally/contracts`), nunca en `@ally/contracts` (que sigue sin depender de `better-auth`/`@ally/db`).
+Dirección de dependencia nueva: `@ally/auth → @ally/contracts`. Sin ciclo: `@ally/contracts` no importa
+nada de `@ally/auth`.
+
+### Archivos tocados (diff atómico — 2 archivos)
+
+- `packages/auth/package.json` — agregada `"@ally/contracts": "workspace:*"` a `dependencies`; el nuevo
+  archivo de test sumado a `test:unit`/`test` (no a `test:integration` — no toca DB, ver por qué abajo).
+- `packages/auth/src/session-user.contract.test.ts` (nuevo) — el assertion type-level. **Sin
+  aserciones runtime** (no `it()`/`expect()`): solo necesita tipar limpio (`bun x tsc --noEmit`).
+  `bun test` lo recoge igual (queda en "Ran N tests across M files" con 0 tests aportados) para
+  confirmar que el módulo resuelve/compila como parte de la corrida normal.
+
+### Por qué no es un `satisfies`/asignación directa y literal
+
+`auth.$Infer.Session.user` (better-auth) **no** es literalmente asignable a `SessionUser`
+(`@ally/contracts`) tal cual, por dos razones reales, ninguna es un bug:
+
+1. **`createdAt` es `Date` en better-auth, `string` (ISO) en `SessionUser`.** Ya documentado en T6:
+   `SessionUser` valida el body JSON que de verdad viaja por HTTP, no el objeto en memoria. Pero
+   comparar los dos tipos tal cual haría fallar el compilador por una razón que no tiene nada que ver
+   con una deriva real. El test aplica un mapeo `Serialized<T>` (`Date` → `string`) **antes** de
+   comparar — modela lo que pasa de verdad al pasar por `c.json(...)` (Hono → `JSON.stringify` →
+   `Date.prototype.toJSON()` = ISO string).
+2. **`image` es opcional en better-auth (`string | null | undefined`), requerido en `SessionUser`
+   (`string | null`, nunca `undefined`).** Es una simplificación deliberada del contrato de wire, no
+   un bug de este test. El test aplica `NormalizeOptional<T>` (todas las keys `-?`, y si el tipo de un
+   campo incluía `undefined`, lo reemplaza por `| null`) — esto **modela una obligación real para quien
+   construya `GET /me` en T8**: tiene que hacer `image: user.image ?? null`, no puede reenviar
+   `undefined` tal cual. Quedó documentado en el archivo mismo para que T8 no lo descubra a los
+   golpes.
+3. **`linkedProviders` se excluye a propósito** (`Omit<SessionUser, "linkedProviders">`) — no es un
+   campo que better-auth infiera; se deriva de las filas `account` (ya documentado en T6). No es
+   parte de lo que este test puede/debe vigilar.
+
+Con esos dos mapeos (`Serialized` + `NormalizeOptional`) aplicados al lado better-auth, y
+`linkedProviders` excluido del lado `@ally/contracts`, la asignación **sí** tipa limpio — confirmado
+corriendo `bun x tsc --noEmit` en verde. Si un upgrade de better-auth cambia un nombre/tipo de campo
+que `SessionUser` espeja (`id`/`name`/`email`/`emailVerified`/`image`/`createdAt`), esa línea deja de
+tipar y `tsc` lo revienta ahí, no en producción.
+
+### Por qué en `test:unit`, no en `test:integration`
+
+Ambos imports (`import type { SessionUser } from "@ally/contracts"` y `import type { auth } from
+"./auth"`) son **type-only** — se borran enteros en tiempo de compilación (`isolatedModules`/
+`verbatimModuleSyntax`, ya activos en el `tsconfig.json` del package). Esto significa que el archivo
+**nunca** dispara el `parseEnv(process.env)` eager de `auth.ts` en runtime — no necesita ninguna env
+var seteada, ni DB. Corre limpio en cualquier proceso `bun test`, sin condición de carrera con
+`auth.test.ts` (a diferencia de por qué T5 tuvo que separar `test:unit`/`test:integration` en dos
+procesos).
+
+### Verificación ejecutada
+
+```bash
+cd packages/auth
+bun x tsc --noEmit     # limpio
+bun run test
+# → bun test src/env.test.ts src/auth.test.ts src/session-user.contract.test.ts: 16 pass, 0 fail
+# → bun test src/session.integration.test.ts: 3 pass, 0 fail
+```
+
+(16 pass — igual que antes de este cambio: el archivo nuevo aporta 0 tests runtime, solo se compila.)
+
+### Confirmación explícita de scope
+
+Solo se tocó `packages/auth` (2 archivos). Nada en `apps/api`, `@ally/contracts`, `@ally/db`,
+`apps/web`/`apps/landing`.
+
+---
+
+## T7 — Montar better-auth en Hono + middleware de sesión
+
+**Qué:** expone `/api/auth/*` (incluidos los callbacks OAuth, que caen dentro del wildcard) por HTTP en
+`apps/api`, y agrega el middleware que puebla `c.get("user")`/`c.get("session")` en cada request — **sin
+bloquear** (el guard 401 es `requireAuth`, T8, explícitamente fuera de esta tarea, no implementado).
+
+### Investigación previa (Context7, better-auth 1.6.23 — no de memoria)
+
+Consulté `/better-auth/better-auth` (doc `docs/integrations/hono.mdx`) para el patrón exacto. Confirma
+literal lo que ya anticipaba el arch doc:
+
+```ts
+const app = new Hono<{
+  Variables: { user: typeof auth.$Infer.Session.user | null; session: typeof auth.$Infer.Session.session | null }
+}>();
+
+app.use("*", async (c, next) => {
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session) { c.set("user", null); c.set("session", null); await next(); return; }
+  c.set("user", session.user);
+  c.set("session", session.session);
+  await next();
+});
+
+app.on(["POST", "GET"], "/api/auth/*", (c) => auth.handler(c.req.raw));
+```
+
+La doc de better-auth usa `@hono/node-server`'s `serve(app)` para levantar — **no aplica acá**: `apps/api`
+sirve nativo en Bun (`src/index.ts`, `export default { fetch: app.fetch, port }`, ya de T2), así que solo
+tomé la forma del `app`/middleware/mount, no el arranque. También confirmé (mismo doc) el listado completo
+de rutas por default de better-auth (`/sign-in/social`, `/callback/:id`, `/get-session`, `/sign-out`,
+`/list-accounts`, etc.) — usé `/get-session` como la "ruta conocida" del test de montaje porque no requiere
+ningún body/roundtrip para responder `!= 404`.
+
+### Archivos tocados/creados (diff atómico)
+
+- `apps/api/package.json` — `"@ally/auth": "workspace:*"` a `dependencies` (el middleware y el mount la
+  importan en producción); `"@ally/db": "workspace:*"` y `"better-auth": "^1.6.23"` a `devDependencies`
+  (**solo** las usa el test de la sección siguiente, para sembrar una sesión real — igual patrón que T5 en
+  `packages/auth`; nada de código de producción en `apps/api` importa `@ally/db` directamente todavía).
+- `apps/api/.env.example` (nuevo, commiteado) — documenta **todas** las vars que `@ally/auth` valida
+  fail-fast (`BETTER_AUTH_SECRET`/`URL`, `TRUSTED_ORIGINS`, `GOOGLE_*`/`NOTION_*`) **más `DATABASE_URL`**
+  (necesaria porque `@ally/db` se importa transitivamente vía `@ally/auth`, y Bun autocarga `.env` desde
+  el cwd del proceso — `apps/api` acá, no `packages/auth`/`packages/db`). Ningún valor real.
+- `apps/api/.env` (creado localmente para mi propia verificación — **NO commiteado**, cae bajo
+  `.gitignore: .env`/`.env.*`; confirmado con `git check-ignore -v`. Mismo patrón que T1 con
+  `packages/db/.env`: "cada dev debe crear el suyo copiando `.env.example`"). `DATABASE_URL` apunta al
+  Postgres real de T1 (`postgres://user:password@localhost:5432/ally`) — mismo valor que
+  `packages/db/.env`/`packages/auth`'s test de integración (T5), no un placeholder inerte, porque los
+  tests de este mismo paquete necesitan Postgres real para sembrar sesiones (ver más abajo).
+  `BETTER_AUTH_SECRET` es un secreto generado localmente (`openssl rand -base64 32`), no el mismo de
+  ningún otro `.env` — no hace falta que coincida entre paquetes, cada uno valida su propia sesión con su
+  propio secreto en sus propios tests.
+- `apps/api/src/middleware/session.ts` (nuevo) — `sessionMiddleware` + `type SessionVariables`.
+- `apps/api/src/middleware/session.test.ts` (nuevo, test-first — confirmado rojo:
+  `error: Cannot find module './session'` antes de crear `session.ts`).
+- `apps/api/src/app.ts` (modificado) — tipado `Hono<{ Variables: SessionVariables }>`, cadena
+  `.use("*", sessionMiddleware).route("/health", health).on(["POST","GET"], "/api/auth/*", ...)`.
+- `apps/api/src/app.test.ts` (modificado) — 2 tests nuevos (mount `!= 404` en ruta real de better-auth;
+  404 en una ruta bajo `/api/auth/*` que better-auth no posee, para probar que el wildcard no se traga
+  todo indiscriminadamente).
+
+### El middleware (`apps/api/src/middleware/session.ts`)
+
+```ts
+export type SessionVariables = {
+  user: Session["user"] | null;
+  session: Session["session"] | null;
+};
+
+export async function sessionMiddleware(c: Context<{ Variables: SessionVariables }>, next: Next) {
+  try {
+    const result = await auth.api.getSession({ headers: c.req.raw.headers });
+    c.set("user", result?.user ?? null);
+    c.set("session", result?.session ?? null);
+  } catch {
+    c.set("user", null);
+    c.set("session", null);
+  }
+  await next();
+}
+```
+
+**Solo lee y puebla — no bloquea.** `null` es un resultado normal (usuario anónimo), no un error. El
+`catch` cubre exactamente el caso que pide el arch doc §5/§7 ("si `getSession` falla, degrada a `null`,
+no 500") — probado con un test que manda un `Cookie` con un token con formato inválido (ver abajo).
+
+### El montaje (`apps/api/src/app.ts`)
+
+```ts
+export const app = new Hono<{ Variables: SessionVariables }>()
+  .use("*", sessionMiddleware)
+  .route("/health", health)
+  .on(["POST", "GET"], "/api/auth/*", (c) => auth.handler(c.req.raw));
+```
+
+**Orden importa y es deliberado:** Hono compone los handlers que matchean una ruta **en el orden en que
+se registraron**, sea `.use`/`.get`/`.on`. Si `sessionMiddleware` se registrara después de una ruta, esa
+ruta nunca lo vería ejecutar antes de su propio handler. Por eso `.use("*", sessionMiddleware)` va
+**primero** en la cadena — se aplica también a `/api/auth/*` (igual que el ejemplo oficial de better-auth,
+que también registra su middleware antes del mount), no solo a rutas de dominio futuras.
+
+`/api/auth/*` se monta **directo en el root app**, no como sub-app de dominio (a diferencia de
+`/health`) — better-auth es dueño y valida sus propias rutas internamente (arch doc §2, punto 1); no hay
+nada que envolver. `auth.handler` es `(Request) => Promise<Response>`, por eso recibe `c.req.raw`
+directo.
+
+### Tests — qué prueban y cómo
+
+**`apps/api/src/app.test.ts`** (extiende el archivo de T2, no lo reemplaza):
+- `GET /health` → sigue en 200 (sin cambios, T2).
+- `GET /api/auth/get-session` (sin cookie) → `!= 404` (confirma el montaje; better-auth responde `200`
+  con body `null`, verificado también manualmente con `curl`, ver abajo).
+- `GET /api/auth/this-route-does-not-exist` → `404` (confirma que el wildcard no oculta rutas reales
+  que better-auth no posee — better-auth mismo devuelve 404 para rutas que no reconoce dentro de su
+  propio namespace).
+
+**`apps/api/src/middleware/session.test.ts`** (requiere Postgres real de T1 — mismo patrón de siembra
+que T5 en `packages/auth/src/session.integration.test.ts`, adaptado): una app Hono standalone y separada
+de la `app` de producción (`probeApp`), que cablea **solo** `sessionMiddleware` + una ruta de diagnóstico
+que expone `c.get("user")`/`c.get("session")` — deliberadamente **no** se agregó ninguna ruta de
+inspección a la `app` real (`GET /me` es de T8, no de acá). 3 tests:
+1. Sin cookie → `user`/`session` `null`.
+2. Con cookie de sesión sembrada y firmada (vía `user`/`account` insertados directo con `@ally/db` +
+   instancia `betterAuth()` auxiliar con `testUtils()`, exactamente el patrón de T5, mismo motivo:
+   `better-auth` no expone públicamente cómo firma la cookie) → `user.id`/`user.email`/`session.userId`
+   pobla correctamente.
+3. Cookie con token de sesión con formato inválido → la llamada a `getSession` termina en el `catch` del
+   middleware, la respuesta sigue siendo `200` (no 500) y `user`/`session` quedan en `null` — prueba el
+   camino de degradación explícito del arch doc.
+
+Teardown (`afterAll`) borra el usuario sembrado vía `testCtx.test.deleteUser(...)`; `ON DELETE CASCADE`
+se lleva `account`/`session`. Verificado con `psql` tras correr la suite (2 veces seguidas): 0 filas
+`t7-seed-%` en `user`, 0 filas en `account`/`session` en total.
+
+### Por qué `apps/api` no necesitó separar `test`/`test:integration` (a diferencia de `packages/auth`)
+
+`packages/auth` tuvo que separar en dos invocaciones `bun test` porque dos archivos competían por los
+**mismos nombres de variable de entorno con valores `??=` distintos** (T3's `auth.test.ts` esperaba
+`ally_test`/`dummy-secret-value-not-real`; T5's integration test esperaba el Postgres real). Acá no hay
+esa carrera: **ambos** archivos de test de `apps/api` (`app.test.ts`, `middleware/session.test.ts`) leen
+las **mismas** vars desde el **mismo** `apps/api/.env` real (no hay ningún `??=` compitiendo con otro
+valor) — así que un solo `bun test` sin split alcanza. Documentado acá para que quien agregue el próximo
+test de `apps/api` no reintroduzca sin necesidad el patrón de split de `packages/auth`.
+
+### Verificación manual HTTP real ejecutada (no solo tests)
+
+```bash
+cd apps/api && bun run src/index.ts &
+curl -i http://localhost:3000/health                     # 200 {"status":"ok"}
+curl -i http://localhost:3000/api/auth/get-session        # 200, body: null
+curl -i http://localhost:3000/api/auth/does-not-exist     # 404
+# proceso matado, puerto 3000 liberado (confirmado con lsof -i :3000 → vacío)
+```
+
+### Contratos expuestos (para T8 y futuros LLMs)
+
+- `apps/api/src/app.ts` exporta `app`/`AppType` con `Variables: SessionVariables` ya tipado — **toda**
+  ruta futura montada en este `app` (incluida `/me` en T8) ve `c.get("user")`/`c.get("session")`
+  tipados sin casts.
+- `apps/api/src/middleware/session.ts` exporta `sessionMiddleware` (ya cableado, T8 no necesita
+  tocarlo) y `type SessionVariables` (T8 debe reusar este tipo, no inventar uno nuevo, para el guard
+  `requireAuth`).
+- Base de auth confirmada operativa por HTTP: `/api/auth/*` → `auth.handler`. `GET|POST
+  /api/auth/get-session` responde (no hace falta reimplementarlo en dominio).
+- **D3 sigue intacto:** nada de esta tarea toca `getAccessToken` ni expone tokens de proveedor por HTTP.
+
+### Decisiones/trade-offs (resumen)
+
+- **`@ally/db`/`better-auth` como `devDependencies` de `apps/api`, no `dependencies`:** solo las usa el
+  test de siembra; ningún código de producción en `apps/api` las importa todavía. Se vuelven
+  dependencias de producción reales recién si/cuando código de dominio futuro necesite `@ally/db`
+  directo (la topología del arch doc anticipa `apps/api → @ally/auth, @ally/db, @ally/contracts`, pero
+  T7 no ejerce esa segunda dependencia en runtime).
+- **`probeApp` standalone en el test, no una ruta agregada a la `app` real:** evita que T7 filtre una
+  ruta de diagnóstico al surface HTTP real antes de que T8 decida el contrato real de `/me`.
+- **`apps/api/.env` con `DATABASE_URL` real (no un placeholder tipo `ally_test`):** a diferencia de
+  `packages/auth/src/auth.test.ts` (que no necesita DB real y usa un nombre de DB inexistente a
+  propósito), acá el middleware test sí necesita Postgres real para sembrar/leer sesiones — así que el
+  `.env` de `apps/api` apunta al Postgres real de T1 desde el vamos.
+
+### Confirmación explícita de scope — me detuve antes de T8
+
+**No se implementó ningún guard `requireAuth` (sin `src/middleware/require-auth.ts`).** **No se
+implementó `GET /me` (sin `src/routes/me.ts`, sin tocar `@ally/contracts` desde `apps/api`).** No se
+tocó `apps/web`/`apps/landing`. `packages/db`/`packages/contracts` no se tocaron en esta tarea (T7),
+solo se usan como dependencias de test ya existentes.
+
+---
+
 ## Estado y próximos pasos
 
-**Detenido intencionalmente después de T6**, por instrucción explícita, para revisión humana antes de
-continuar con T7 (montar better-auth en Hono + middleware de sesión) y T8 (`requireAuth` + `GET /me`).
+**T1–T7 y el follow-up de anti-deriva de T6 (Opción A) están implementados, testeados y en verde.**
+Detenido intencionalmente después de T7, por instrucción explícita, para revisión humana antes de
+continuar con **T8** (`requireAuth` + `GET /me` — última tarea de la cadena).
 
-**Punto que requiere decisión humana antes de seguir (ver sección T6 arriba, "Anti-deriva"):** el
-type-level assertion `auth.$Infer.Session.user` → asignable a `SessionUser`, pedido por el arch doc,
-no se implementó por un choque real entre "no tocar `packages/auth`" y "sin dependencia de better-auth/
-`@ally/db` en `@ally/contracts`". Recomiendo Opción A (agregar el assertion en `packages/auth`, que ya
-depende de `better-auth` y puede importar `@ally/contracts` sin ciclos) como un paso explícito, posible
-incluso antes o junto con T7.
+Infra de T1 (`docker compose`) sigue corriendo con las 4 tablas de auth migradas (T4), el adapter
+cableado (T5), los contratos de sesión (T6 + anti-deriva) y el montaje HTTP + middleware (T7) —
+confirmar que sigue "healthy" (`docker compose ps`) antes de continuar; si no, `docker compose up -d`.
+`apps/api/.env` (gitignored) debe existir localmente (copiar `apps/api/.env.example`) para que
+`bun test`/`bun run --hot src/index.ts` funcionen — sin él, `@ally/auth` falla fail-fast al importar.
 
-Infra de T1 (`docker compose`) sigue corriendo, con las 4 tablas de auth migradas (T4) y el adapter ya
-cableado contra ellas (T5) — confirmar que sigue "healthy" (`docker compose ps`) antes de continuar; si
-no, `docker compose up -d`.
+**Lo que T8 puede asumir ya construido, sin reabrir nada de T7:**
+- `apps/api/src/app.ts` → `app`/`AppType`, con `Variables: SessionVariables` ya tipado.
+- `apps/api/src/middleware/session.ts` → `sessionMiddleware` ya cableado en la cadena de `app.ts`;
+  `SessionVariables` es el tipo a reusar para el guard.
+- `@ally/contracts` → `SessionResponse`/`SessionUser`/`AuthProvider`, con el anti-deriva ya verificado
+  contra el shape real de better-auth (`packages/auth/src/session-user.contract.test.ts`) — incluye la
+  obligación documentada para T8: normalizar `image` a `null` si `user.image` viene `undefined`.
 
-**Prerrequisito externo que sigue pendiente** (no bloquea T6/T7, sí bloquea el E2E real de T7 en
-adelante): registrar las apps OAuth de Google y Notion (`*_CLIENT_ID`/`*_CLIENT_SECRET` reales,
+**Prerrequisito externo que sigue pendiente** (no bloquea T7/T8 en unit tests, sí bloquea el E2E real
+del flujo OAuth): registrar las apps OAuth de Google y Notion (`*_CLIENT_ID`/`*_CLIENT_SECRET` reales,
 redirect URIs `http://localhost:3000/api/auth/callback/{google,notion}`).

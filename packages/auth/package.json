@@ -10,11 +10,12 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test src/env.test.ts src/auth.test.ts && bun test src/session.integration.test.ts",
-    "test:unit": "bun test src/env.test.ts src/auth.test.ts",
+    "test": "bun test src/env.test.ts src/auth.test.ts src/session-user.contract.test.ts && bun test src/session.integration.test.ts",
+    "test:unit": "bun test src/env.test.ts src/auth.test.ts src/session-user.contract.test.ts",
     "test:integration": "bun test src/session.integration.test.ts"
   },
   "dependencies": {
+    "@ally/contracts": "workspace:*",
     "@ally/db": "workspace:*",
     "better-auth": "^1.6.23",
     "zod": "^4.4.3"
