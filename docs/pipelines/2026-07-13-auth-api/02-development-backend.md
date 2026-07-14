@@ -1,7 +1,7 @@
 # ally — AUTH (API-side): development log (backend)
 
 > Escrito por `backend-engineer`. Consume `00-architecture.md` (Rev 2) y `01-tasks.md`.
-> **Este log cubre T1, T2 y T3.** Detenido a propósito antes de T4 por instrucción explícita —
+> **Este log cubre T1, T2, T3 y T4.** Detenido a propósito antes de T5 por instrucción explícita —
 > pendiente de revisión humana antes de continuar la cadena.
 
 ---
@@ -307,17 +307,225 @@ connector, sin tocar `@ally/contracts` ni `apps/web`/`apps/landing`.
 
 ---
 
+## T4 — Generar y migrar las tablas de auth (`user`, `session`, `account`, `verification`)
+
+**Qué:** primera migración del repo. Materializa el schema de better-auth como Drizzle en `@ally/db`
+(Opción A / D1) y lo aplica contra el Postgres de T1.
+
+### Bloqueador real encontrado y cómo se resolvió (léase antes de volver a regenerar)
+
+El comando literal del arch/tasks doc **no funciona tal cual está escrito**:
+
+```bash
+bun x @better-auth/cli generate --config packages/auth/src/auth.ts --output packages/db/src/schema/auth.ts
+# → "Couldn't read your auth config. Error: Cannot find module 'bun'"
+```
+
+**Causa raíz:** el CLI de better-auth (paquete real: `@better-auth/cli@1.4.21` — `better-auth` en sí
+**no** tiene bin, así que es `bun x @better-auth/cli`, no `bun x better-auth`) carga `--config` vía
+`jiti` (loader de TS basado en Node), que implementa su propia resolución de módulos y no conoce el
+módulo virtual `"bun"`. `packages/auth/src/auth.ts` importa `db` desde `@ally/db`, cuyo `src/client.ts`
+hace `import { SQL } from "bun"` — esa importación no resuelve bajo `jiti`, sin importar si el CLI se
+invoca vía `bun x` o `npx`. Es una incompatibilidad estructural (código Bun-nativo vs. herramienta de
+codegen basada en Node), no un error de configuración. Confirmado además que esta versión del CLI **no
+tiene flag `--adapter`** (a diferencia de lo que sugieren algunos posts/docs viejos) — solo
+`--config`/`--output`/`--cwd`/`--yes`; el adapter se infiere del config.
+
+**Cómo lo resolví (sin tocar `packages/auth/src/auth.ts` ni `@ally/db`):** `generate` nunca ejecuta
+queries reales contra `db` — solo inspecciona las opciones estáticas del adapter (`provider`, nombres de
+campo) para emitir código Drizzle. Así que creé un config **temporal, no commiteado**
+(`packages/auth/src/_generate-only.config.ts`) con las mismas opciones que `auth.ts` (mismos
+`socialProviders`/`account`/`session`/etc.) pero con un `db` inerte (`{} as unknown as
+Parameters<typeof drizzleAdapter>[0]`) en vez del `db` real de `@ally/db` — evitando así la cadena de
+imports que llega a `"bun"`. Corrí el CLI contra ese config, y lo borré inmediatamente después de generar
+(`rm packages/auth/src/_generate-only.config.ts`) — **no queda en el working tree ni se commitea**. El
+procedimiento completo, con el snippet exacto, queda documentado en `packages/auth/README.md` (sección
+"Regenerating the Drizzle schema") para que la próxima vez que cambie `auth.ts` no haya que
+redescubrir esto.
+
+**Verificación de que esto es válido y no una desviación de la Opción A:** el `.sql` resultante (ver
+abajo) es exactamente el schema estándar de better-auth para `provider: "pg"` con los mismos
+`socialProviders`/`account` que el `auth.ts` real — el stub de `db` solo afecta la introspección de
+Drizzle en tiempo de generación, no el shape de las tablas emitidas (que depende de las *opciones* de
+`betterAuth()`, no de la instancia de conexión). No hubo que editar a mano ninguna columna generada.
+
+### Pasos ejecutados
+
+1. **Generar el schema Drizzle** (con el workaround de arriba) →
+   `packages/db/src/schema/auth.ts` (nuevo archivo, generado — **no editar a mano**, regenerar).
+2. **Barrel:** `packages/db/src/schema/index.ts` ahora hace `export * from "./auth"` (antes `export {}`).
+3. **`pnpm --filter @ally/db db:generate`** (drizzle-kit real, sin workarounds — este paso sí corre
+   normal porque `drizzle.config.ts` no importa `@ally/db`, solo lee `DATABASE_URL` de `process.env` y el
+   schema TS ya generado) → `packages/db/migrations/0000_wakeful_captain_cross.sql` +
+   `packages/db/migrations/meta/{_journal.json,0000_snapshot.json}`.
+4. **Review a ojo del `.sql`** (íntegro, pegado abajo) — confirmado: `user.id text PRIMARY KEY`,
+   `user.email` unique, `account` con `provider_id`/`account_id`/`access_token`/`refresh_token`/
+   `access_token_expires_at`/`refresh_token_expires_at`/`id_token`/`scope` + FK `user_id` → `user.id` **ON
+   DELETE CASCADE**, `session.token` unique + FK `user_id` cascade, índices en `account.user_id`,
+   `session.user_id`, `verification.identifier`. Solo `CREATE TABLE`/`ALTER TABLE ADD CONSTRAINT`/`CREATE
+   INDEX` — **sin drops** (primera migración). Nota: `account.password` existe como columna nullable —
+   es el default de better-auth para la tabla `account` compartida entre todos los métodos de auth
+   (incluso sin `emailAndPassword` configurado); se acepta tal cual (D2: no parchear a mano los defaults
+   generados).
+5. **`pnpm --filter @ally/db db:migrate`** — falló la primera vez: `drizzle-kit migrate` necesita un
+   driver Postgres compatible con Node instalado como devDependency para su **propia** conexión (esto es
+   independiente del driver de runtime de la app, que sigue siendo `drizzle-orm/bun-sql`/`Bun.sql` — no
+   cambia nada de `@ally/db/src/client.ts`). Agregué `postgres` como devDependency de `@ally/db`
+   (`pnpm --filter @ally/db add -D postgres`) — único cambio de dependencias de esta tarea. Documentado en
+   `packages/db/README.md`.
+6. **Migración aplicada** contra el Postgres de T1 (`docker compose ps` confirmó "healthy" antes de
+   empezar). Verificación real post-migración con `psql` (no solo confiar en el log de drizzle-kit):
+   `\dt` → 4 tablas (`account`, `session`, `user`, `verification`); `\d account` y `\d "user"` confirman
+   tipos/columnas/FKs exactos del `.sql`.
+
+**`better-auth migrate` NO se usó (nunca se invocó). `drizzle-kit push` NO se usó.**
+
+### `.sql` de migración completo (`packages/db/migrations/0000_wakeful_captain_cross.sql`)
+
+```sql
+CREATE TABLE "account" (
+	"id" text PRIMARY KEY NOT NULL,
+	"account_id" text NOT NULL,
+	"provider_id" text NOT NULL,
+	"user_id" text NOT NULL,
+	"access_token" text,
+	"refresh_token" text,
+	"id_token" text,
+	"access_token_expires_at" timestamp,
+	"refresh_token_expires_at" timestamp,
+	"scope" text,
+	"password" text,
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "session" (
+	"id" text PRIMARY KEY NOT NULL,
+	"expires_at" timestamp NOT NULL,
+	"token" text NOT NULL,
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp NOT NULL,
+	"ip_address" text,
+	"user_agent" text,
+	"user_id" text NOT NULL,
+	CONSTRAINT "session_token_unique" UNIQUE("token")
+);
+--> statement-breakpoint
+CREATE TABLE "user" (
+	"id" text PRIMARY KEY NOT NULL,
+	"name" text NOT NULL,
+	"email" text NOT NULL,
+	"email_verified" boolean DEFAULT false NOT NULL,
+	"image" text,
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp DEFAULT now() NOT NULL,
+	CONSTRAINT "user_email_unique" UNIQUE("email")
+);
+--> statement-breakpoint
+CREATE TABLE "verification" (
+	"id" text PRIMARY KEY NOT NULL,
+	"identifier" text NOT NULL,
+	"value" text NOT NULL,
+	"expires_at" timestamp NOT NULL,
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
+ALTER TABLE "account" ADD CONSTRAINT "account_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "session" ADD CONSTRAINT "session_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "account_userId_idx" ON "account" USING btree ("user_id");--> statement-breakpoint
+CREATE INDEX "session_userId_idx" ON "session" USING btree ("user_id");--> statement-breakpoint
+CREATE INDEX "verification_identifier_idx" ON "verification" USING btree ("identifier");
+```
+
+### Contratos expuestos (para T5+ y futuros LLMs)
+
+- `packages/db/src/schema/auth.ts` exporta `user`, `session`, `account`, `verification` (tablas Drizzle
+  `pgTable`) + `userRelations`/`sessionRelations`/`accountRelations`. **Generado — no editar a mano.**
+  Regenerar vía el procedimiento de `packages/auth/README.md` si cambia `auth.ts`.
+- `packages/db/src/schema/index.ts` re-exporta todo `./auth` — cualquiera que importe `@ally/db`
+  (`import { schema } from "@ally/db"` o `import * as schema from "@ally/db/src/schema"`) ve las 4 tablas.
+- `user.id: text` PK confirmado (D2) — toda FK `user_id` de dominio futura debe ser `text`.
+- Las 4 tablas existen y están migradas en el Postgres local (`docker compose`, T1).
+- `packages/db/package.json` tiene una devDependency nueva: `postgres` (solo para `drizzle-kit`
+  generate/migrate; el runtime de la app sigue en `drizzle-orm/bun-sql`).
+
+### Archivos tocados/creados
+
+- `packages/db/src/schema/auth.ts` (nuevo, generado)
+- `packages/db/src/schema/index.ts` (barrel actualizado)
+- `packages/db/migrations/0000_wakeful_captain_cross.sql` (nuevo)
+- `packages/db/migrations/meta/_journal.json`, `meta/0000_snapshot.json` (nuevos, metadata de drizzle-kit)
+- `packages/db/package.json` (+`postgres` devDependency)
+- `pnpm-lock.yaml` (mecánico, por el install de arriba)
+- `packages/auth/README.md` (documenta el workaround de regeneración + estado T4)
+- `packages/db/README.md` (documenta la devDependency `postgres` y que ya no está "foundation only")
+- **Nada tocado** en `packages/auth/src/auth.ts` (el adapter sigue **sin** `schema` — eso es T5),
+  `packages/contracts`, `apps/api`, `apps/web`, `apps/landing`.
+
+### Verificación ejecutada
+
+```bash
+# Postgres de T1 seguía "healthy" (docker compose ps) — no hizo falta levantarlo de nuevo.
+
+cd packages/db
+DATABASE_URL=postgres://user:password@localhost:5432/ally bun x tsc --noEmit   # limpio
+DATABASE_URL=postgres://user:password@localhost:5432/ally bun test             # 1 pass
+
+cd packages/auth
+bun x tsc --noEmit   # limpio
+bun test             # 16 pass, 0 fail (verificado que sigue igual que en T3 — ver nota abajo)
+
+cd apps/api
+bun x tsc --noEmit   # limpio
+bun test             # 1 pass (sin cambios, no tocado en T4)
+```
+
+**Nota sobre un efecto secundario que casi rompe el test de T3 (y cómo se corrigió):** para el primer
+intento de generación (antes de descubrir que el workaround con config-stub no necesitaba env vars
+reales) creé un `packages/auth/.env` de desarrollo con valores dummy. Bun autocarga `.env` desde el cwd
+en `bun test`, y como `auth.test.ts` usa `??=` para sus propios valores dummy (T3), ese `.env` pisaba el
+valor esperado por un test (`BETTER_AUTH_SECRET`), rompiéndolo. Al pasar al workaround final (config-stub
+con valores inertes hardcodeados, sin leer `process.env`), ese `.env` dejó de ser necesario — lo borré
+(`rm packages/auth/.env`) y `bun test` de `@ally/auth` volvió a 16/16 verde. No quedó ningún `.env` nuevo
+en el working tree; `packages/db/.env` (de T1, gitignored) es el único que sigue existiendo localmente.
+
+### Decisiones/trade-offs
+
+- **Config-stub temporal para el CLI en vez de tocar `@ally/db` o `auth.ts`:** alternativa descartada
+  fue construir el `db` de generación con un driver Postgres real (`pg`/`postgres`) importado
+  directamente en `auth.ts`, pero eso habría significado tocar el archivo de producción real solo para
+  destrabar una herramienta de codegen — mayor blast radius que un archivo descartable. El stub inerte
+  (`{} as unknown as ...`) es válido porque `generate` no ejecuta ninguna query.
+- **`postgres` como devDependency de `@ally/db`, no `pg`:** ambos están soportados por drizzle-kit;
+  elegí `postgres` (paquete más liviano, API simple) sin razón más allá de preferencia — es
+  intercambiable si el equipo prefiere `pg`.
+- **No documenté esto como "desviación de la Opción A"** porque la Opción A (better-auth genera, drizzle-kit
+  migra) sigue intacta — el bloqueo era puramente sobre *cómo invocar* el generador de better-auth en un
+  monorepo Bun-nativo, no sobre la autoridad de migración ni el shape del schema resultante.
+
+### Confirmación explícita de scope
+
+**Me detuve antes de T5.** El adapter en `packages/auth/src/auth.ts` sigue sin `schema` cableado (línea
+`drizzleAdapter(db, { provider: "pg" })`, sin tocar). No se escribió ningún test de integración contra
+Postgres real vía `auth.api.getSession`. No se montó nada en Hono/`apps/api`. Ningún archivo de
+`packages/contracts` fue tocado.
+
+---
+
 ## Estado y próximos pasos
 
-**Detenido intencionalmente después de T3**, por instrucción explícita, para revisión humana antes de
-continuar con T4 (generar + migrar las tablas de auth — primera migración reviewable del repo). No se
-tocó ningún archivo de `packages/contracts`, `packages/intelligence`, `packages/db/src/schema/`, ni
-`apps/web`/`apps/landing`.
+**Detenido intencionalmente después de T4**, por instrucción explícita, para revisión humana antes de
+continuar con T5 (cablear `schema` en el adapter + test de integración con sesión sembrada). No se tocó
+ningún archivo de `packages/contracts`, `apps/web`/`apps/landing`, ni `packages/auth/src/auth.ts`.
 
-Infra de T1 (`docker compose`) sigue siendo el prerequisito para T4/T5 (necesita Postgres real para migrar
-y para el test de integración de T5). Confirmar que sigue corriendo (`docker compose ps`) antes de
-arrancar T4; si no, `docker compose up -d`.
+Infra de T1 (`docker compose`) sigue corriendo y ahora tiene las 4 tablas de auth migradas — confirmar
+que sigue "healthy" (`docker compose ps`) antes de arrancar T5; si no, `docker compose up -d`.
 
-**Prerrequisito externo que sigue pendiente** (no bloquea T4, sí bloquea el E2E real de T7 en adelante):
+**Nota importante para T5 (o quien retome):** al cablear `schema` en el `drizzleAdapter`, el schema a
+importar es `import * as authSchema from "@ally/db"` (o el barrel específico) — las tablas ya están
+en `packages/db/src/schema/auth.ts` y re-exportadas desde `packages/db/src/schema/index.ts`.
+
+**Prerrequisito externo que sigue pendiente** (no bloquea T5, sí bloquea el E2E real de T7 en adelante):
 registrar las apps OAuth de Google y Notion (`*_CLIENT_ID`/`*_CLIENT_SECRET` reales, redirect URIs
 `http://localhost:3000/api/auth/callback/{google,notion}`).

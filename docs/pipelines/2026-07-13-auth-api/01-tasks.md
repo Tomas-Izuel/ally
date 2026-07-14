@@ -81,8 +81,14 @@ scaffolding. Ver preguntas abiertas 1 y 3 del arch doc.
 - **Goal:** materializar el schema de auth como Drizzle en `@ally/db` y aplicarlo con el pipeline reviewable.
   **Primera migración del repo.**
 - **Acceptance criteria:**
-  - `better-auth generate --adapter drizzle --config packages/auth/src/auth.ts --output
-    packages/db/src/schema/auth.ts` → escribe `pgTable` de `user`/`session`/`account`/`verification`.
+  - Generación del schema con el CLI `@better-auth/cli generate` (flags reales: `--config`/`--output`,
+    **no** existe `--adapter`). El CLI carga el `--config` vía `jiti` (loader Node) que **no resuelve el
+    `import { SQL } from "bun"`** de `@ally/db/client.ts`, así que apuntar `--config` directo a
+    `packages/auth/src/auth.ts` falla (`Cannot find module 'bun'`). Procedimiento real: generar contra un
+    config temporal con un `db` inerte (idéntico salvo el cliente), y borrarlo tras generar — `generate` solo
+    inspecciona las opciones estáticas del adapter, nunca ejecuta queries. Escribe `pgTable` de
+    `user`/`session`/`account`/`verification` en `packages/db/src/schema/auth.ts`. **Flujo completo y
+    reproducible documentado en `packages/auth/README.md`.**
   - `export * from "./auth"` en `packages/db/src/schema/index.ts`.
   - `pnpm --filter @ally/db db:generate` (drizzle-kit) → `.sql` en `migrations/`. **Review a ojo:** `user.id
     text PK`, `email unique`; **[Rev 2] `account` con `provider_id`, `account_id`, `access_token`,

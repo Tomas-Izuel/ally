@@ -6,7 +6,15 @@ Shared Postgres data-access layer for the ally monorepo. Runs
 `docs/pipelines/2026-07-12-db-access-orm-vs-bun-sql/00-architecture.md`
 for the full decision record.
 
-**Status:** foundation only. No tables are defined yet (see `src/schema/index.ts`).
+**Status:** first tables landed — the better-auth schema (`user`/`session`/`account`/
+`verification`, generated, not hand-written; see `packages/auth/README.md`). No domain
+tables yet (see `src/schema/index.ts`).
+
+**`drizzle-kit generate`/`migrate` need a Node-compatible Postgres driver** as a
+devDependency purely for the CLI's own DB connection — this is unrelated to the app's
+runtime driver, which stays on `drizzle-orm/bun-sql` (`@ally/db`'s own client never
+changes). `postgres` is that devDependency; without it `drizzle-kit migrate` fails with
+"please install either of 'pg', 'postgres', ...".
 
 ## Layout
 

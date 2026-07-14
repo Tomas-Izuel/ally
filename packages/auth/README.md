@@ -4,7 +4,10 @@ Owns the [better-auth](https://better-auth.com) instance configured for social O
 (Google + Notion, **identity-only** — see
 `docs/pipelines/2026-07-13-auth-api/00-architecture.md`, decision D3).
 
-**Status:** bootstrap only (T3). No Drizzle schema is wired into the adapter yet.
+**Status:** T3 + T4 done. The Drizzle schema (`user`/`session`/`account`/`verification`) has
+been generated into `@ally/db` and migrated into the local Postgres — see
+`packages/db/src/schema/auth.ts` and `packages/db/migrations/0000_wakeful_captain_cross.sql`.
+The adapter here still has **no `schema` wired in** (that's T5 — see below).
 
 ## Layout
 
@@ -50,20 +53,85 @@ connector (Notion ingestion, Google Drive, etc.) should read the session's
 OAuth token by default. Connectors get their own grant via
 `user_connector.credentials_ref` (domain schema, out of scope here).
 
+## Regenerating the Drizzle schema (T4 — read before re-running `generate`)
+
+The installed CLI is `@better-auth/cli@1.4.21` (invoked via `bun x @better-auth/cli`,
+**not** `bun x better-auth` — the `better-auth` package itself has no bin). Its
+`generate` command has **no `--adapter` flag** in this version (unlike some docs/blog
+posts) — it only takes `--config`/`--output`/`--cwd`/`--yes`, and infers the adapter from
+whatever `betterAuth({...})` config you point it at.
+
+**The literal command from the architecture/tasks docs does NOT work as written:**
+
+```bash
+# This fails:
+bun x @better-auth/cli generate --config packages/auth/src/auth.ts --output packages/db/src/schema/auth.ts
+# → "Couldn't read your auth config. Error: Cannot find module 'bun'"
+```
+
+**Root cause:** the CLI loads `--config` through `jiti` (a Node-based TS loader), which
+implements its own module resolution and has no notion of Bun's virtual `"bun"` module.
+`packages/auth/src/auth.ts` imports `db` from `@ally/db`, whose `src/client.ts` does
+`import { SQL } from "bun"` — that import is unresolvable under jiti, regardless of
+whether the CLI itself is invoked via `bun x` or `npx`. This is a structural
+Bun-native-code vs. Node-based-codegen-tool incompatibility, not a config mistake.
+
+**Workaround (what T4 actually did) — a generation-only stand-in config:**
+
+`generate` never issues real queries against `db` — it only inspects the adapter's
+static options (`provider`, field names) to emit Drizzle table code. So: temporarily
+create a config file *identical to `auth.ts`'s options* but with an inert placeholder
+in place of the real `@ally/db`-backed `db`, run the CLI against that, then delete it.
+
+```ts
+// packages/auth/src/_generate-only.config.ts (TEMPORARY — do not commit)
+import { betterAuth } from "better-auth";
+import { drizzleAdapter } from "better-auth/adapters/drizzle";
+
+const dbStub = {} as unknown as Parameters<typeof drizzleAdapter>[0];
+
+export const auth = betterAuth({
+  database: drizzleAdapter(dbStub, { provider: "pg" }),
+  secret: "dev-only-dummy-secret-not-for-production-use-1234",
+  baseURL: "http://localhost:3000",
+  trustedOrigins: ["http://localhost:5173"],
+  socialProviders: {
+    google: { clientId: "dummy-google-client-id", clientSecret: "dummy-google-client-secret" },
+    notion: { clientId: "dummy-notion-client-id", clientSecret: "dummy-notion-client-secret" },
+  },
+  account: {
+    encryptOAuthTokens: true,
+    updateAccountOnSignIn: true,
+    accountLinking: { enabled: true, trustedProviders: ["google", "notion"] },
+  },
+});
+```
+
+```bash
+bun x @better-auth/cli generate \
+  --config packages/auth/src/_generate-only.config.ts \
+  --output packages/db/src/schema/auth.ts \
+  --yes
+rm packages/auth/src/_generate-only.config.ts
+```
+
+**If `packages/auth/src/auth.ts`'s config changes** (new provider, new `account`/
+`session` option that affects the schema): update both the real `auth.ts` **and** this
+stand-in's options in lockstep, re-run the command above, then go through the repo's
+normal pipeline: `pnpm --filter @ally/db db:generate` → **read the `.sql` by eye** →
+commit schema + `.sql` together → `pnpm --filter @ally/db db:migrate`.
+**`better-auth migrate` and `drizzle-kit push` are both banned.**
+
+`drizzle-kit migrate`/`generate` also need a Node-compatible Postgres driver as a
+devDependency of `@ally/db` purely for the CLI's own connection (unrelated to the
+app's runtime driver, which stays on `drizzle-orm/bun-sql`) — `postgres` was added for
+this; see `packages/db/package.json`.
+
 ## Deferred (later tasks in this chain — do not implement here)
 
-- **Generate + migrate the Drizzle schema** (T4):
-  `better-auth generate --adapter drizzle --config packages/auth/src/auth.ts --output packages/db/src/schema/auth.ts`,
-  then the repo's normal `db:generate` → review `.sql` → commit → `db:migrate`
-  pipeline. **`better-auth migrate` and `drizzle-kit push` are both banned.**
 - **Wire `schema` into the adapter** + a DB-backed integration test using a
   seeded session (no real OAuth roundtrip) (T5).
 - Mounting `auth.handler`/`auth.api.getSession` in Hono, the session
   middleware, `requireAuth`, and `GET /me` (T7/T8) — all `apps/api` work.
 - `@ally/contracts` session/user shapes (`AuthProvider`, `SessionUser`,
   `SessionResponse`) (T6).
-
-If `packages/auth/src/auth.ts`'s config changes (new provider, new
-`account`/`session` option that affects the schema), re-run the `generate`
-command above and go through the review → migrate pipeline again — the
-Drizzle schema is derived from this config, not hand-maintained.

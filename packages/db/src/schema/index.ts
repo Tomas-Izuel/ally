@@ -1,19 +1,17 @@
 /**
  * Schema barrel — single source of truth for Drizzle table definitions.
  *
- * Intentionally empty. This is the atomic-foundation step for `packages/db`:
- * wire the Drizzle client on `Bun.sql` with a (currently empty) schema so
- * `db.query.*` typing is ready the moment tables land.
+ * `auth.ts` (user/session/account/verification) is authored by
+ * `better-auth generate` (see docs/pipelines/2026-07-13-auth-api/01-tasks.md
+ * T4) — do not hand-edit those table definitions; regenerate instead.
  *
- * No tables are defined here yet. In particular, the first real schema work
- * will be the pgvector embedding tables (a typed `vector(...)` column + an
- * HNSW index via `.using('hnsw', table.embedding.op('vector_cosine_ops'))`),
- * which is gated on the ai-advisor confirming:
- *   - the embedding model (drives vector dimensions), and
- *   - the distance metric used at query time (drives the index `op`).
- * See docs/pipelines/2026-07-12-db-access-orm-vs-bun-sql/00-architecture.md
- * §7 (open question 2) for the pending decision.
+ * Domain tables (e.g. the pgvector embedding tables) still don't exist here.
+ * The first vector schema is gated on the ai-advisor confirming the
+ * embedding model (drives vector dimensions) and the distance metric used at
+ * query time (drives the index `op`). See
+ * docs/pipelines/2026-07-12-db-access-orm-vs-bun-sql/00-architecture.md §7
+ * (open question 2) for the pending decision.
  *
  * Add `export * from './<table>'` per table module as they're created.
  */
-export {};
+export * from "./auth";
