@@ -1,7 +1,7 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 
-import { db } from "@ally/db";
+import { db, schema } from "@ally/db";
 
 import { parseEnv } from "./env";
 
@@ -10,12 +10,14 @@ import { parseEnv } from "./env";
 const env = parseEnv(process.env);
 
 /**
- * Bootstrap-only better-auth instance (T3, architecture doc §5 "Bootstrap
- * chicken-and-egg"). The Drizzle adapter is intentionally constructed
- * WITHOUT a `schema`: `better-auth generate` (T4) needs this config as-is to
- * author the `user`/`session`/`account`/`verification` tables into
- * @ally/db. Only once those tables exist and are migrated does T5 wire
- * `schema` back into this adapter.
+ * better-auth instance (T3: bootstrap config; T5: schema wired back in).
+ *
+ * The bootstrap chicken-and-egg (architecture doc §5) is now closed: T4
+ * generated + migrated the `user`/`session`/`account`/`verification` tables
+ * into @ally/db from this same config (minus `schema`, which didn't exist
+ * yet to pass). Now that those tables exist, `schema` is passed back to the
+ * Drizzle adapter so better-auth maps its models onto the actual Drizzle
+ * table objects (not just table-name inference) for every query it runs.
  *
  * D3 (architecture doc §4): login is identity-only for both providers.
  * `auth.api.getAccessToken({ providerId, userId })` remains available as a
@@ -25,6 +27,7 @@ const env = parseEnv(process.env);
 export const auth = betterAuth({
   database: drizzleAdapter(db, {
     provider: "pg",
+    schema,
   }),
 
   secret: env.BETTER_AUTH_SECRET,

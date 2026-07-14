@@ -10,7 +10,9 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test src/env.test.ts src/auth.test.ts && bun test src/session.integration.test.ts",
+    "test:unit": "bun test src/env.test.ts src/auth.test.ts",
+    "test:integration": "bun test src/session.integration.test.ts"
   },
   "dependencies": {
     "@ally/db": "workspace:*",

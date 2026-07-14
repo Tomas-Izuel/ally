@@ -4,10 +4,11 @@ Owns the [better-auth](https://better-auth.com) instance configured for social O
 (Google + Notion, **identity-only** — see
 `docs/pipelines/2026-07-13-auth-api/00-architecture.md`, decision D3).
 
-**Status:** T3 + T4 done. The Drizzle schema (`user`/`session`/`account`/`verification`) has
+**Status:** T3 + T4 + T5 done. The Drizzle schema (`user`/`session`/`account`/`verification`) has
 been generated into `@ally/db` and migrated into the local Postgres — see
 `packages/db/src/schema/auth.ts` and `packages/db/migrations/0000_wakeful_captain_cross.sql`.
-The adapter here still has **no `schema` wired in** (that's T5 — see below).
+The adapter now has `schema` wired in (T5) and is verified against a real Postgres — see
+"Testing" below.
 
 ## Layout
 
@@ -21,14 +22,52 @@ src/
   index.ts     # public entry: re-exports `auth` and `type Session`
 ```
 
-## Why the Drizzle adapter has no `schema` yet
+## Why the Drizzle adapter didn't have `schema` at first (T3/T4), and now does (T5)
 
-`drizzleAdapter(db, { provider: "pg" })` is constructed **without** `schema` on
-purpose — this is the documented "bootstrap chicken-and-egg" (architecture
-doc §5): `better-auth generate` (T4) needs this config, as-is, to author the
+`drizzleAdapter(db, { provider: "pg" })` was constructed **without** `schema` at
+first, on purpose — the documented "bootstrap chicken-and-egg" (architecture
+doc §5): `better-auth generate` (T4) needed this config, as-is, to author the
 `user` / `session` / `account` / `verification` Drizzle tables into
-`@ally/db`. Only once those tables exist and are migrated does a later task
-(T5) pass `schema` back into this adapter.
+`@ally/db`. Now that those tables exist and are migrated, `auth.ts` passes
+`schema` (imported from `@ally/db`) back into the adapter, so better-auth maps
+its models onto the real Drizzle table objects instead of just inferring
+table names.
+
+## Testing
+
+Two separate `bun test` invocations, wired through `package.json`'s `test`
+script — **do not run bare `bun test`** (see "Why two invocations" below):
+
+```bash
+docker compose up -d               # from the repo root — Postgres must be healthy
+bun run test                       # runs test:unit then test:integration
+
+# or individually:
+bun run test:unit                  # env.test.ts + auth.test.ts — no DB needed
+bun run test:integration            # session.integration.test.ts — needs live Postgres
+```
+
+`session.integration.test.ts` (T5) seeds a `user` + `account` row directly via
+`@ally/db` (no better-auth involved), then uses a throwaway auxiliary
+`betterAuth()` instance — sharing the exact same `db`/`schema`/`secret` as the
+real `auth` — with better-auth's own `testUtils()` plugin
+(`better-auth/plugins`) to mint a validly HMAC-signed session for that seeded
+user without an OAuth roundtrip. It then calls the **real** `auth.api
+.getSession` and asserts it returns the seeded user. See the file's header
+comment for why hand-signing the cookie was rejected (better-auth's cookie
+signature scheme isn't part of its public export surface). Teardown deletes
+the seeded user; `ON DELETE CASCADE` on `session.user_id`/`account.user_id`
+(migration `0000_wakeful_captain_cross.sql`) removes the rest.
+
+**Why two invocations:** `bun test` runs every matched file in one process
+sharing `process.env` and the module cache. `auth.test.ts` (T3) seeds fake
+env vars via `??=` and expects those exact dummy values back; the
+integration test needs a **real** `DATABASE_URL`/`BETTER_AUTH_SECRET`. Since
+whichever file's `beforeAll` runs first wins the `??=` race, running them
+together intermittently breaks one or the other. Splitting into two `bun
+test` processes (via the `test` script) gives each its own `process.env`.
+**If you add another unit test file**, add it to `test:unit`/the `test`
+script's first invocation, not a bare glob.
 
 ## Setup
 
@@ -129,9 +168,9 @@ this; see `packages/db/package.json`.
 
 ## Deferred (later tasks in this chain — do not implement here)
 
-- **Wire `schema` into the adapter** + a DB-backed integration test using a
-  seeded session (no real OAuth roundtrip) (T5).
-- Mounting `auth.handler`/`auth.api.getSession` in Hono, the session
-  middleware, `requireAuth`, and `GET /me` (T7/T8) — all `apps/api` work.
 - `@ally/contracts` session/user shapes (`AuthProvider`, `SessionUser`,
   `SessionResponse`) (T6).
+- Mounting `auth.handler`/`auth.api.getSession` in Hono, the session
+  middleware, `requireAuth`, and `GET /me` (T7/T8) — all `apps/api` work.
+- The real OAuth roundtrip (Google/Notion) — validated manually/E2E once the
+  OAuth apps are registered, not by unit tests.

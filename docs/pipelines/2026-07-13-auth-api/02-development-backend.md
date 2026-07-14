@@ -1,7 +1,7 @@
 # ally — AUTH (API-side): development log (backend)
 
 > Escrito por `backend-engineer`. Consume `00-architecture.md` (Rev 2) y `01-tasks.md`.
-> **Este log cubre T1, T2, T3 y T4.** Detenido a propósito antes de T5 por instrucción explícita —
+> **Este log cubre T1, T2, T3, T4 y T5.** Detenido a propósito antes de T6 por instrucción explícita —
 > pendiente de revisión humana antes de continuar la cadena.
 
 ---
@@ -513,19 +513,201 @@ Postgres real vía `auth.api.getSession`. No se montó nada en Hono/`apps/api`. 
 
 ---
 
+## T5 — Cablear el schema en el adapter + verificación contra DB real
+
+**Qué:** cierra el bootstrap chicken-and-egg dejado abierto desde T3/T4: `packages/auth/src/auth.ts`
+ahora pasa `schema` al `drizzleAdapter`, y se agrega un test de integración que prueba ese cableado
+contra el Postgres real de T1 sin ningún roundtrip OAuth.
+
+### Cambio en `auth.ts` (el único cambio de producción)
+
+```diff
+-import { db } from "@ally/db";
++import { db, schema } from "@ally/db";
+...
+ export const auth = betterAuth({
+   database: drizzleAdapter(db, {
+     provider: "pg",
++    schema,
+   }),
+```
+
+`schema` es el barrel `export * as schema from "./schema/index"` de `@ally/db` (ya existía, sin
+cambios en `@ally/db`) — expone `{ user, session, account, verification, userRelations,
+sessionRelations, accountRelations }`. Como los nombres de tabla/columna que better-auth espera
+coinciden 1:1 con lo que el propio `better-auth generate` escribió en T4, no hizo falta ningún
+override de `modelName` (la forma `schema: { ...schema, user: schema.users }` de la doc de
+better-auth es solo para cuando los nombres difieren). Verificado con Context7 contra
+`docs/adapters/drizzle.mdx` de better-auth.
+
+### El test de integración — qué siembra, qué verifica, cómo hace teardown
+
+Nuevo archivo: `packages/auth/src/session.integration.test.ts` (3 tests). Requiere Postgres real
+(`docker compose up -d`, T1) — no toca red externa ni Google/Notion.
+
+**El problema que hubo que resolver primero (documentado en el header del archivo y en el README):**
+better-auth firma la cookie de sesión (`better-auth.session_token`) con HMAC-SHA256 sobre el secreto
+(`packages/better-auth/src/crypto/index.ts`, función `makeSignature` — confirmado leyendo el código
+fuente vía Context7). Esa función **no** es parte de la superficie pública del paquete (el subpath
+`better-auth/crypto` solo re-exporta hashing de contraseñas — verificado contra el `exports` map real
+de `node_modules/better-auth@1.6.23/package.json`). Sembrar una fila `session` a mano con un token
+elegido por mí y luego construir la cookie firmada yo mismo habría significado reimplementar un
+detalle interno no documentado — frágil, puede cambiar sin aviso en un futuro bump de better-auth.
+
+**Solución adoptada (confirmada vía Context7 contra `docs/plugins/test-utils.mdx`, y verificada
+leyendo directamente `node_modules/better-auth@1.6.23/dist/plugins/test-utils/*.mjs` para confirmar
+que existe en la versión instalada):** better-auth expone oficialmente el plugin `testUtils()`
+(`better-auth/plugins`) exactamente para este caso — mintear una sesión válida y firmada para un
+`userId` dado sin pasar por OAuth. La documentación de better-auth es explícita: este plugin va en
+una instancia **auxiliar, solo-para-test**, nunca en la config de producción. Por eso el test:
+
+1. **Siembra directo, sin better-auth**, vía `@ally/db` (`db.insert(schema.user).values(...)` y
+   `db.insert(schema.account).values(...)` con `providerId: "google"`) — esto prueba que el lado de
+   **lectura** (`auth.api.getSession` y las aserciones de columnas de `account`) encuentra filas que
+   better-auth nunca escribió, es decir, que el cableado `schema` del adapter mapea de verdad a estas
+   tablas reales.
+2. Construye una instancia `betterAuth()` **auxiliar y descartable** (definida solo dentro del test,
+   nunca en `auth.ts`), con el **mismo** `db`, el **mismo** `schema` recién cableado, y el **mismo**
+   `secret`/`baseURL` que la instancia real — más el plugin `testUtils()`. Su `ctx.test.login({
+   userId })` escribe una fila `session` real en Postgres (a través del mismo adapter/schema bajo
+   prueba) y devuelve un `Headers` con la cookie correctamente firmada.
+3. Llama a `auth.api.getSession({ headers })` de la instancia **real** (importada de `./auth`, la que
+   `packages/auth/src/auth.ts` exporta) y verifica que devuelve `user.id`/`user.email` del usuario
+   sembrado en el paso 1 — esto es lo que prueba que el cableado del schema funciona de punta a punta
+   contra Postgres real. Como ambas instancias comparten el mismo secreto, la cookie firmada por la
+   auxiliar es válida para la real.
+4. Verifica además, con una lectura directa vía `@ally/db` (`db.query.session.findFirst(...)`), que la
+   fila `session` creada en el paso 2 tiene el `userId` correcto.
+5. Un tercer test confirma que `auth.api.getSession` con headers vacíos devuelve `null` (sin sesión).
+
+**Teardown:** `afterAll` llama `testCtx.test.deleteUser(seededUserId)` (helper del propio plugin,
+vía el adapter) — el `ON DELETE CASCADE` en `session.user_id`/`account.user_id` (de la migración
+`0000_wakeful_captain_cross.sql`, T4) se encarga de las filas `session`/`account` sembradas. Verificado
+con `psql` tras correr los tests: `select count(*) from "user" where email like 't5-seed-%'` → `0`, y
+lo mismo para `account`/`session` → `0`. Corrí la suite dos veces seguidas para confirmar que es
+repetible (no quedan filas colgadas entre corridas).
+
+### Problema de aislamiento entre archivos de test (y cómo se resolvió)
+
+Al correr `bun test` a secas (todos los archivos del package en el mismo proceso), `auth.test.ts`
+(T3, que siembra env vars dummy con `??=` y espera esos valores literales de vuelta) y el nuevo test
+de integración (que necesita `DATABASE_URL`/`BETTER_AUTH_SECRET` **reales**) compiten por las mismas
+variables de `process.env` — quien corra primero “gana” el `??=` y rompe al otro archivo. Es la misma
+clase de problema que T4 ya había señalado con el autoload de `.env` de Bun.
+
+**Solución:** en vez de tocar `auth.test.ts` (fuera de mi alcance — es de T3, ya revisado), separé la
+ejecución en dos procesos `bun test` distintos vía el script `test` de `packages/auth/package.json`:
+
+```diff
+-    "test": "bun test"
++    "test": "bun test src/env.test.ts src/auth.test.ts && bun test src/session.integration.test.ts",
++    "test:unit": "bun test src/env.test.ts src/auth.test.ts",
++    "test:integration": "bun test src/session.integration.test.ts"
+```
+
+Cada invocación de `bun test` tiene su propio `process.env`, así que ya no compiten. **Trade-off
+explícito:** esto hardcodea nombres de archivo en el script; documentado en el README para que quien
+agregue un test unitario nuevo lo sume a la primera invocación (no a un glob genérico). Es la solución
+mínima y explicada que pide CLAUDE.md — una alternativa más "limpia" (separar por carpeta
+`src/unit/`/`src/integration/`) habría movido archivos de T3 fuera de mi alcance de T5.
+
+**Importante:** correr `bun test` a secas (sin pasar por el script de `package.json`) vuelve a
+reproducir el choque — usar siempre `bun run test` / `pnpm --filter @ally/auth test`.
+
+### Contratos expuestos / estado de la instancia `auth`
+
+- `packages/auth/src/auth.ts`: `drizzleAdapter(db, { provider: "pg", schema })` — el adapter ya
+  resuelve modelos better-auth (`user`/`session`/`account`/`verification`) contra las tablas Drizzle
+  reales de `@ally/db`, verificado contra Postgres.
+- `auth.api.getSession({ headers })` operativo end-to-end contra Postgres real (probado); degrada a
+  `null` sin cookie (probado). Sigue sin cablear en HTTP/Hono — eso es T7.
+- Nada nuevo expuesto para connectors: D3 sigue intacto, el test no toca `getAccessToken` ni ningún
+  flujo de connector.
+
+### Archivos tocados/creados (diff atómico — 3 archivos)
+
+- `packages/auth/src/auth.ts` — una línea (`schema` en el adapter) + comentario actualizado.
+- `packages/auth/package.json` — script `test` dividido en dos invocaciones + `test:unit`/
+  `test:integration` nuevos.
+- `packages/auth/src/session.integration.test.ts` — nuevo, 3 tests.
+- `packages/auth/README.md` — actualicé el estado (T5 done), la sección "por qué no tenía schema" para
+  reflejar que ahora sí lo tiene, agregué una sección "Testing" documentando el comando/infra
+  requerida y por qué son dos invocaciones, y moví el ítem T5 de "Deferred" a hecho. (No contaba como
+  uno de los "pocos archivos" de código/test, es solo doc — pero lo listo para que quede trazado.)
+- **Nada tocado** en `packages/contracts`, `apps/api`, `apps/web`, `apps/landing`,
+  `packages/auth/src/env.ts`, `packages/auth/src/auth.test.ts`, `packages/auth/src/index.ts`,
+  `packages/db/*`.
+
+### Verificación ejecutada (resultados reales)
+
+```bash
+docker compose ps   # postgres + redis "healthy" (ya estaban arriba desde T1/T4)
+
+cd packages/auth
+bun run test
+# → bun test src/env.test.ts src/auth.test.ts: 16 pass, 0 fail, 28 expect() calls
+# → bun test src/session.integration.test.ts: 3 pass, 0 fail, 8 expect() calls
+# (corrido dos veces seguidas: mismo resultado ambas veces — repetible)
+bun x tsc --noEmit   # limpio
+
+cd ../db
+DATABASE_URL=postgres://user:password@localhost:5432/ally bun test        # 1 pass
+DATABASE_URL=postgres://user:password@localhost:5432/ally bun x tsc --noEmit  # limpio
+
+cd ../../apps/api
+bun test             # 1 pass (sin cambios, no tocado en T5)
+bun x tsc --noEmit   # limpio
+```
+
+`git status --short` (raíz del repo) tras T5: solo `packages/auth/package.json`,
+`packages/auth/src/auth.ts` modificados + `packages/auth/src/session.integration.test.ts` sin
+trackear (el `README.md` de `@ally/auth` también quedó modificado). Nada más.
+
+### Decisiones/trade-offs (resumen)
+
+- **Instancia `betterAuth()` auxiliar con `testUtils()` en vez de firmar la cookie a mano:** explicado
+  arriba — `makeSignature` no es API pública, reimplementarla habría sido apostar a un detalle interno
+  no versionado. `testUtils()` es la vía oficial y documentada (Context7 + confirmado en el paquete
+  instalado) para este escenario exacto.
+- **La fila `session` se crea vía la instancia auxiliar (a través del adapter), no vía
+  `db.insert` directo** — es la única desviación del enunciado literal ("sembrar... session válida...
+  vía @ally/db"). Justificación: un `db.insert` directo con un token elegido a mano no puede producir
+  una cookie que `auth.api.getSession` acepte sin la firma HMAC (que no es replicable de forma segura/
+  documentada). La fila sí termina siendo una fila real en Postgres, escrita a través del **mismo**
+  adapter/schema que es objeto de este test, y se verifica independientemente por lectura directa
+  (`db.query.session.findFirst`). El `user` y el `account` sí se sembraron 100% directo y sin
+  intervención de better-auth, tal cual pedía el enunciado.
+- **Split de `bun test` en dos invocaciones** en vez de tocar `auth.test.ts` — mantiene T3 intocado
+  (fuera de mi alcance) a costa de una lista de archivos hardcodeada en el script; documentado como
+  deuda menor en el README para cuando crezca la cantidad de tests unitarios.
+- **README actualizado** seleccionado como el lugar para documentar "cómo correr el test de
+  integración" en detalle, siguiendo el mismo patrón que T3/T4 (que ya documentaban ahí su propio
+  setup/flujo), en vez de duplicarlo únicamente en este dev log.
+
+### Confirmación explícita de scope
+
+**Me detuve antes de T6.** No se tocó `@ally/contracts` (sin `AuthProvider`/`SessionUser`/
+`SessionResponse`). No se montó nada en Hono/`apps/api` (sin rutas `/api/auth/*`, sin middleware de
+sesión, sin `requireAuth`, sin `/me`). No se corrió ningún flujo OAuth real contra Google/Notion (ese
+prerrequisito externo — registrar las apps OAuth — sigue pendiente y no bloqueó T5, tal como anticipaba
+el arch doc).
+
 ## Estado y próximos pasos
 
-**Detenido intencionalmente después de T4**, por instrucción explícita, para revisión humana antes de
-continuar con T5 (cablear `schema` en el adapter + test de integración con sesión sembrada). No se tocó
-ningún archivo de `packages/contracts`, `apps/web`/`apps/landing`, ni `packages/auth/src/auth.ts`.
+**Detenido intencionalmente después de T5**, por instrucción explícita, para revisión humana antes de
+continuar con T6 (contratos de sesión en `@ally/contracts`: `AuthProvider`, `SessionUser` con
+`linkedProviders`, `SessionResponse`). No se tocó ningún archivo de `packages/contracts`,
+`apps/web`/`apps/landing`.
 
-Infra de T1 (`docker compose`) sigue corriendo y ahora tiene las 4 tablas de auth migradas — confirmar
-que sigue "healthy" (`docker compose ps`) antes de arrancar T5; si no, `docker compose up -d`.
+Infra de T1 (`docker compose`) sigue corriendo, con las 4 tablas de auth migradas (T4) y el adapter ya
+cableado contra ellas (T5) — confirmar que sigue "healthy" (`docker compose ps`) antes de continuar; si
+no, `docker compose up -d`.
 
-**Nota importante para T5 (o quien retome):** al cablear `schema` en el `drizzleAdapter`, el schema a
-importar es `import * as authSchema from "@ally/db"` (o el barrel específico) — las tablas ya están
-en `packages/db/src/schema/auth.ts` y re-exportadas desde `packages/db/src/schema/index.ts`.
+**Nota para T6 (o quien retome):** el shape a espejar en `SessionUser`/`SessionResponse` es
+`auth.$Infer.Session` (exportado como `type Session` desde `packages/auth/src/index.ts`, T3) — ya
+probado extremo a extremo contra Postgres real en T5, así que T6 puede confiar en que ese shape es el
+que de verdad devuelve `auth.api.getSession` en producción, no solo lo que la config declara.
 
-**Prerrequisito externo que sigue pendiente** (no bloquea T5, sí bloquea el E2E real de T7 en adelante):
-registrar las apps OAuth de Google y Notion (`*_CLIENT_ID`/`*_CLIENT_SECRET` reales, redirect URIs
-`http://localhost:3000/api/auth/callback/{google,notion}`).
+**Prerrequisito externo que sigue pendiente** (no bloquea T6, sí bloquea el E2E real de T7 en
+adelante): registrar las apps OAuth de Google y Notion (`*_CLIENT_ID`/`*_CLIENT_SECRET` reales,
+redirect URIs `http://localhost:3000/api/auth/callback/{google,notion}`).
