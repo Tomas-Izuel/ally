@@ -4,6 +4,7 @@ import { auth } from "@ally/auth";
 
 import { sessionMiddleware, type SessionVariables } from "./middleware/session";
 import { health } from "./routes/health";
+import { me } from "./routes/me";
 
 // Root app stays thin: one Hono instance per domain, mounted here.
 //
@@ -22,6 +23,7 @@ import { health } from "./routes/health";
 export const app = new Hono<{ Variables: SessionVariables }>()
   .use("*", sessionMiddleware)
   .route("/health", health)
+  .route("/me", me)
   .on(["POST", "GET"], "/api/auth/*", (c) => auth.handler(c.req.raw));
 
 // Exported for future end-to-end typed contracts (hc<AppType>(...)).

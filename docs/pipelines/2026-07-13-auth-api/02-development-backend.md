@@ -1,9 +1,9 @@
 # ally — AUTH (API-side): development log (backend)
 
 > Escrito por `backend-engineer`. Consume `00-architecture.md` (Rev 2) y `01-tasks.md`.
-> **Este log cubre T1, T2, T3, T4, T5, T6 (+ su follow-up de anti-deriva, Opción A) y T7.** Detenido a
-> propósito antes de T8 por instrucción explícita — pendiente de revisión humana antes del guard
-> `requireAuth` y `GET /me`, última tarea de la cadena.
+> **Este log cubre T1–T8** (T6 incluye su follow-up de anti-deriva, Opción A). **T8 es la última tarea de
+> la cadena — el MVP de auth API-side (T1–T8) está completo**, pendiente de revisión humana. Ver "Estado
+> final" al cierre de la sección T8 para lo que queda explícitamente fuera de alcance.
 
 ---
 
@@ -1124,26 +1124,232 @@ solo se usan como dependencias de test ya existentes.
 
 ---
 
-## Estado y próximos pasos
+## T8 — Guard `requireAuth` + ruta protegida `GET /me` (tenancy)
 
-**T1–T7 y el follow-up de anti-deriva de T6 (Opción A) están implementados, testeados y en verde.**
-Detenido intencionalmente después de T7, por instrucción explícita, para revisión humana antes de
-continuar con **T8** (`requireAuth` + `GET /me` — última tarea de la cadena).
+**Qué:** última tarea de la cadena. Materializa el punto donde nace la **tenancy** (`userId`) y expone
+el primer (y único, en este planning) endpoint protegido, `GET /me`, que valida la cadena completa
+`sessionMiddleware (T7) → requireAuth (T8) → handler`.
 
-Infra de T1 (`docker compose`) sigue corriendo con las 4 tablas de auth migradas (T4), el adapter
-cableado (T5), los contratos de sesión (T6 + anti-deriva) y el montaje HTTP + middleware (T7) —
-confirmar que sigue "healthy" (`docker compose ps`) antes de continuar; si no, `docker compose up -d`.
-`apps/api/.env` (gitignored) debe existir localmente (copiar `apps/api/.env.example`) para que
-`bun test`/`bun run --hot src/index.ts` funcionen — sin él, `@ally/auth` falla fail-fast al importar.
+### Archivos tocados/creados (diff atómico)
 
-**Lo que T8 puede asumir ya construido, sin reabrir nada de T7:**
-- `apps/api/src/app.ts` → `app`/`AppType`, con `Variables: SessionVariables` ya tipado.
-- `apps/api/src/middleware/session.ts` → `sessionMiddleware` ya cableado en la cadena de `app.ts`;
-  `SessionVariables` es el tipo a reusar para el guard.
-- `@ally/contracts` → `SessionResponse`/`SessionUser`/`AuthProvider`, con el anti-deriva ya verificado
-  contra el shape real de better-auth (`packages/auth/src/session-user.contract.test.ts`) — incluye la
-  obligación documentada para T8: normalizar `image` a `null` si `user.image` viene `undefined`.
+- `apps/api/src/middleware/require-auth.ts` (nuevo) — el guard.
+- `apps/api/src/middleware/require-auth.test.ts` (nuevo, test-first — confirmado rojo: `error: Cannot
+  find module './require-auth'` antes de crear el archivo).
+- `apps/api/src/routes/me.ts` (nuevo) — `GET /me`.
+- `apps/api/src/routes/me.test.ts` (nuevo, test-first — confirmado rojo: `404` en vez de `401`/`200`
+  antes de montar `/me` en `app.ts`).
+- `apps/api/src/app.ts` (modificado, 2 líneas) — import de `me` + `.route("/me", me)` en la cadena.
+- `apps/api/package.json` (modificado) — `@ally/db` pasa de `devDependencies` a `dependencies` (ahora
+  `me.ts` lo importa en producción, no solo los tests) y se agrega `@ally/contracts` a `dependencies`
+  (no estaba listada en absoluto). `better-auth` se queda en `devDependencies` (solo lo usa el test de
+  siembra, igual que T7).
+- `pnpm-lock.yaml` — mecánico, por el `pnpm install` que resuelve el nuevo edge `apps/api → @ally/contracts`.
+- **Nada tocado** en `packages/auth`, `packages/db`, `packages/contracts`, `apps/web`, `apps/landing`.
 
-**Prerrequisito externo que sigue pendiente** (no bloquea T7/T8 en unit tests, sí bloquea el E2E real
-del flujo OAuth): registrar las apps OAuth de Google y Notion (`*_CLIENT_ID`/`*_CLIENT_SECRET` reales,
-redirect URIs `http://localhost:3000/api/auth/callback/{google,notion}`).
+### El guard (`apps/api/src/middleware/require-auth.ts`)
+
+```ts
+export type AuthVariables = SessionVariables & { userId: string };
+
+export const requireAuth = createMiddleware<{ Variables: AuthVariables }>(async (c, next) => {
+  const user = c.get("user");
+  if (!user) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  c.set("userId", user.id);
+  await next();
+});
+```
+
+- **No reimplementa la lectura de sesión.** Solo lee `c.get("user")`, ya poblado (o `null`) por
+  `sessionMiddleware` (T7), que corre antes en la cadena de `app.ts` (`.use("*", sessionMiddleware)` va
+  primero). Esto es exactamente lo que pedía la instrucción de tarea.
+- **Shape de error consistente:** `{ error: "Unauthorized" }`, `401`, vía `c.json(...)` directo (no
+  `HTTPException` + `app.onError`) — no había ningún error handler centralizado en el repo todavía y
+  agregar uno ahora habría sido un cambio fuera del alcance atómico de T8 (T2 explícitamente dejó
+  `app.onError` diferido "para cuando haya rutas que puedan fallar de verdad" — ahora hay una, pero el
+  guard resuelve su propio 401 sin necesitar esa infraestructura). Documentado como decisión, no omisión:
+  si más adelante se agrega `app.onError`/`HTTPException` centralizados, este shape (`{ error: string }`)
+  es el precedente a seguir para consistencia.
+- **Usa `createMiddleware<{ Variables }>` de `hono/factory`** (patrón confirmado vía Context7 contra
+  `docs/context-api.md`/`docs/routing-patterns.md` de Hono — "Chaining Multiple Handlers for
+  Authentication and Authorization" es literalmente este caso: middleware que hace `c.set` de una
+  variable nueva tras validar una existente).
+- **Por qué `AuthVariables` extiende `SessionVariables` en vez de definir su propio tipo desde cero:**
+  reusa el tipo de T7 tal cual pide la instrucción ("reusá `SessionVariables`... no inventes uno nuevo").
+
+### La ruta (`apps/api/src/routes/me.ts`)
+
+`me` es su propio sub-Hono (`new Hono<{ Variables: AuthVariables }>()`), igual patrón que `health.ts` —
+mismo archivo aplica `.use("*", requireAuth)` y `.get("/", handler)` **en la misma cadena de métodos**,
+así el handler ve `c.get("userId")` tipado sin casts (ambos, guard y handler, comparten el mismo `Env`
+del sub-app; a diferencia de pasar el guard como argumento de un solo `app.get(path, mw, handler)`,
+donde la inferencia de tipos de Hono entre argumentos de un mismo overload no está garantizada de forma
+estable — se evitó apostar a eso). Se monta en `app.ts` vía `.route("/me", me)`, igual que `/health`:
+Hono no exige que el `Env` del sub-app coincida con el del root app (ya lo prueba `health.ts`, que ni
+siquiera tipa `Variables`), y las variables que puso `sessionMiddleware` en el contexto compartido siguen
+visibles dentro del sub-app en runtime.
+
+**Construcción del `SessionResponse` (las dos transformaciones documentadas en
+`packages/auth/src/session-user.contract.test.ts`, T6 anti-deriva):**
+
+```ts
+const user = c.get("user")!;      // no-null: requireAuth ya devolvió 401 si faltaba
+const session = c.get("session")!; // sessionMiddleware siempre setea ambos juntos (T7)
+...
+image: user.image ?? null,                 // transformación 1: opcional -> null
+createdAt: user.createdAt.toISOString(),   // transformación 2: Date -> string ISO
+```
+
+- El `!` sobre `c.get("user")`/`c.get("session")` está documentado en el código: es una garantía real
+  de runtime (el guard ya cortó si `user` era `null`; `sessionMiddleware` siempre setea `user`/`session`
+  juntos desde el mismo resultado de `auth.api.getSession`), no una aserción ciega — el tipo de
+  `SessionVariables` se mantiene nullable a propósito porque es compartido por toda la app (rutas
+  públicas también lo ven), así que en cualquier ruta *detrás* del guard el `!` es correcto y necesario.
+
+**Derivación de `linkedProviders`:**
+
+```ts
+const KNOWN_PROVIDERS = new Set(AuthProvider.options); // ["google","notion"] — fuente única (@ally/contracts)
+
+const accountRows = await db.query.account.findMany({
+  where: (account, { eq }) => eq(account.userId, userId),
+  columns: { providerId: true },
+});
+
+const linkedProviders = [...new Set(accountRows.map((row) => row.providerId))].filter(
+  (providerId): providerId is AuthProvider => KNOWN_PROVIDERS.has(providerId as AuthProvider),
+);
+```
+
+- Consulta `account` vía `@ally/db` (API relacional de Drizzle, mismo estilo `(account, { eq }) => ...`
+  usado en T5/T7), proyectando **solo** `providerId` (`columns: { providerId: true }`) — ninguna columna
+  de token sale nunca de esta query hacia la respuesta HTTP (D3 intacto).
+- Dedupe (`Set`) + filtro contra `AuthProvider.options` (el enum Zod de `@ally/contracts`, no una lista
+  hardcodeada) — si `account.provider_id` tuviera algún día un valor fuera de `google`/`notion` (dato
+  corrupto o un provider agregado a la tabla sin actualizar el enum), se descarta en vez de tirar un 500
+  al validar contra `SessionResponse`.
+
+**Validación final:** `SessionResponse.parse({...})` antes de `c.json(body)` — si la construcción de
+arriba tuviera un error de shape, el test lo detecta como una excepción no capturada (500), no como un
+body silenciosamente incorrecto. `AppType` (tipado end-to-end) sigue intacto: `me` usa métodos
+encadenados, igual que exige el patrón de `hono-bun`.
+
+### Tests — qué prueban y cómo
+
+**`apps/api/src/middleware/require-auth.test.ts`** (2 tests, sin DB): un `probeApp` standalone que fake
+el paso previo de `sessionMiddleware` (un middleware trivial que setea `user`/`session` desde un header
+de test, `x-fake-user-id`) — prueba el guard **en aislamiento**, sin depender de Postgres ni de una
+sesión real firmada. Cubre: sin `user` en contexto → `401` + `{ error: "Unauthorized" }`; con `user` →
+sigue y expone `userId`.
+
+**`apps/api/src/routes/me.test.ts`** (2 tests, requiere Postgres real de T1 — mismo patrón de siembra que
+T5/T7): corre contra la `app` real de producción (`apps/api/src/app.ts`), no un probe app, porque es la
+superficie HTTP real que agrega T8.
+1. `GET /me` sin cookie → `401` + `{ error: "Unauthorized" }`.
+2. Siembra un `user` + un `account` (`providerId: "google"`) directo vía `@ally/db`; mintea una cookie de
+   sesión válida con la instancia `betterAuth()` auxiliar + `testUtils()` (igual patrón que T5/T7 —
+   `better-auth` no expone públicamente cómo firma la cookie); `GET /me` con esa cookie → `200` +
+   body que **pasa `SessionResponse.parse(...)`**, con `linkedProviders === ["google"]` (refleja
+   exactamente el único `account` sembrado), `image === null`, `createdAt` como string (verificado en el
+   JSON crudo antes de parsear, no solo en el tipo).
+
+Teardown (`afterAll` → `testCtx.test.deleteUser(seededUserId)`) igual que T5/T7; verificado con `psql`
+tras correr la suite (dos veces seguidas): `0` filas `t8-seed-%` en `user`, `0` en `account`/`session`.
+
+### Verificación ejecutada (resultados reales)
+
+```bash
+docker compose ps   # postgres + redis "healthy" (sin cambios desde T1)
+
+cd apps/api
+bun test
+# → 10 pass, 0 fail, 27 expect() calls, 4 archivos (corrido 2 veces seguidas: mismo resultado, repetible)
+bun x tsc --noEmit   # limpio
+
+cd ../../packages/db && bun test && bun x tsc --noEmit          # 1 pass, limpio
+cd ../contracts && bun test && bun x tsc --noEmit                # 9 pass, limpio
+cd ../auth && bun run test && bun x tsc --noEmit                 # 16 pass + 3 pass, limpio
+```
+
+**Verificación manual HTTP real ejecutada** (no solo tests): levanté `bun run src/index.ts` y:
+
+```bash
+curl -i http://localhost:3000/me
+# → 401 {"error":"Unauthorized"}
+curl -i http://localhost:3000/health
+# → 200 {"status":"ok"}   (sanity — nada roto)
+```
+
+Proceso matado al terminar, puerto 3000 liberado (`lsof -i :3000` → vacío). `psql` confirmó `0` filas
+huérfanas de los tests (`select count(*) from "user" where email like 't8-seed-%'` → `0`; igual en
+`account`/`session`).
+
+`git status --short` tras T8: `apps/api/package.json`, `apps/api/src/app.ts`, `pnpm-lock.yaml`
+modificados; `apps/api/src/middleware/require-auth.ts`/`.test.ts`, `apps/api/src/routes/me.ts`/`.test.ts`
+sin trackear. Nada tocado en `packages/*`, `apps/web`, `apps/landing`.
+
+### Cómo verificar `/me` manualmente
+
+```bash
+docker compose up -d                       # si no estaba arriba
+cp apps/api/.env.example apps/api/.env     # si no existe ya, y completar valores locales
+cd apps/api && bun run --hot src/index.ts  # o: pnpm --filter api dev
+
+# Sin sesión:
+curl -i http://localhost:3000/me
+# Esperado: HTTP 401, body {"error":"Unauthorized"}
+
+# Con sesión: no hay login social real disponible aún (apps OAuth de Google/
+# Notion no registradas — prerrequisito externo pendiente). Para probar /me
+# con una sesión real hace falta o (a) registrar esas apps y completar un
+# login real vía navegador, o (b) sembrar una sesión de la misma forma que
+# los tests (ver apps/api/src/routes/me.test.ts) contra una instancia
+# corriendo, p.ej. desde un script/REPL de Bun.
+```
+
+### Decisiones/trade-offs (resumen)
+
+- **`{ error: "Unauthorized" }` en vez de `HTTPException`/`app.onError`:** más simple, no requiere
+  infraestructura nueva fuera de alcance; documentado como el precedente de shape si se centraliza el
+  manejo de errores más adelante.
+- **`me` como su propio sub-Hono con guard y handler en la misma cadena de métodos:** evita apostar a la
+  inferencia de tipos de Hono entre argumentos separados de un mismo `app.get(path, mw, handler)`; sigue
+  el mismo patrón ya establecido por `health.ts`.
+- **`@ally/db` pasa de `devDependency` a `dependency` de `apps/api`:** es la primera vez que código de
+  producción (no solo tests) de `apps/api` importa `@ally/db` directamente — exactamente el momento que
+  el arch doc anticipaba (`apps/api → @ally/auth, @ally/db, @ally/contracts`, §5).
+- **Filtro de `linkedProviders` contra `AuthProvider.options`** (no una lista hardcodeada) — mantiene
+  `@ally/contracts` como fuente única del set de proveedores, tal como documenta T6.
+
+### Estado final: MVP de auth API-side (T1–T8) — COMPLETO
+
+Las 8 tareas de `01-tasks.md` están implementadas, testeadas (`bun test` verde en los 4 packages/apps
+tocados: `apps/api`, `@ally/auth`, `@ally/db`, `@ally/contracts`) y con `tsc --noEmit` limpio en los 4.
+La cadena completa funciona de punta a punta contra Postgres real (sin roundtrip OAuth real, por el
+prerrequisito externo pendiente — ver abajo):
+
+`sessionMiddleware (T7)` puebla `user`/`session` en cada request → `requireAuth (T8)` corta con `401`
+si no hay `user`, o expone `userId` (el tenant) → `GET /me (T8)` devuelve `SessionResponse` con
+`linkedProviders` derivado de `account`.
+
+**Explícitamente fuera de alcance de este planning (documentado también en `00-architecture.md` §8):**
+
+1. **E2E OAuth real (Google/Notion) bloqueado por un prerrequisito externo no técnico:** registrar las
+   apps OAuth de Google y Notion (`GOOGLE_CLIENT_ID`/`SECRET`, `NOTION_CLIENT_ID`/`SECRET` reales, redirect
+   URIs `http://localhost:3000/api/auth/callback/{google,notion}`). Sin esto, nadie puede loguearse de
+   verdad vía navegador — todos los tests de este planning (T5/T7/T8) siembran sesiones directamente
+   porque Google/Notion no son testeables en unit tests, tal como anticipaba el arch doc desde el inicio.
+2. **`apps/web`** — ningún botón de login social, cliente `better-auth/client`, guard de ruta en el SPA.
+   Fuera de lane desde el arch doc (Rev 2, §1: "apps/web queda fuera de este planning").
+3. **La capa de connectors** (ingesta Notion/Google Drive, su propio OAuth) — D3 dejó la decisión tomada
+   (grants separados, login identidad-only) pero no se implementó nada de eso acá.
+4. **Rate-limiting sobre Redis, 2FA, passkeys, magic link, orgs/RBAC, billing/`user_plan`** — post-MVP,
+   tal como cierra §7/§8 del arch doc.
+5. **`app.onError`/`HTTPException` centralizados** — el guard resuelve su propio 401 sin esa
+   infraestructura (ver decisión arriba); si una ruta de dominio futura necesita manejo de errores más
+   rico, es un cambio aditivo, no un rework de lo que T8 entrega.
+
+**Nada más queda pendiente de este planning.** El siguiente paso natural (fuera de este alcance) es que
+el usuario registre las apps OAuth externas para el E2E manual real, y que `code-reviewer` revise la
+rama completa T1–T8 antes de cualquier commit/merge.
