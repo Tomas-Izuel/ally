@@ -1,0 +1,45 @@
+# Local dev infra for ally. Not used for prod (RDS is the deploy target — see
+# docs/pipelines/2026-07-13-auth-api/00-architecture.md §7).
+#
+# Postgres uses the pgvector/pgvector image because @ally/db will need the
+# `vector` extension available for embeddings/RAG (packages/db/README.md
+# "Deferred" section — the extension itself isn't CREATE EXTENSION'd yet,
+# that lands with the first vector column).
+#
+# Credentials below are throwaway local-dev only and match
+# packages/db/.env.example (DATABASE_URL=postgres://user:password@localhost:5432/ally).
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: ally
+    ports:
+      - "5432:5432"
+    volumes:
+      - ally_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d ally"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - ally_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  ally_postgres_data:
+  ally_redis_data:
