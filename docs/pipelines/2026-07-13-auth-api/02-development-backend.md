@@ -1,8 +1,8 @@
 # ally — AUTH (API-side): development log (backend)
 
 > Escrito por `backend-engineer`. Consume `00-architecture.md` (Rev 2) y `01-tasks.md`.
-> **Este log cubre T1, T2, T3, T4 y T5.** Detenido a propósito antes de T6 por instrucción explícita —
-> pendiente de revisión humana antes de continuar la cadena.
+> **Este log cubre T1, T2, T3, T4, T5 y T6.** Detenido a propósito antes de T7 por instrucción explícita —
+> pendiente de revisión humana antes de continuar la cadena (montaje en Hono, middleware, guard, `/me`).
 
 ---
 
@@ -692,22 +692,188 @@ sesión, sin `requireAuth`, sin `/me`). No se corrió ningún flujo OAuth real c
 prerrequisito externo — registrar las apps OAuth — sigue pendiente y no bloqueó T5, tal como anticipaba
 el arch doc).
 
+## T6 — Contratos de sesión en `@ally/contracts`
+
+**Qué:** define en `@ally/contracts` los contratos de **respuesta** que consumirá `GET /me` (T8) y,
+después, el front: `AuthProvider`, `SessionUser` (con `linkedProviders`) y `SessionResponse`. **Solo
+contratos de salida** — no se re-envuelve ningún endpoint de input de better-auth (login/callback), tal
+como cierra §2.1 y §6 del arch doc.
+
+### Archivos tocados (diff atómico — 1 package, 3 archivos)
+
+- `packages/contracts/src/auth.ts` (nuevo) — los tres schemas + tipos inferidos.
+- `packages/contracts/src/auth.test.ts` (nuevo, escrito **antes** que `auth.ts` — confirmado rojo:
+  `Cannot find module './auth'` con los 9 tests fallando/erroreando antes de crear el archivo).
+- `packages/contracts/src/index.ts` — barrel, agregada una línea: `export * from "./auth"`.
+- **Nada tocado** en `apps/api`, `packages/auth`, `packages/db`, `apps/web`, `apps/landing` — confirmado
+  con `git status --short` tras terminar (ver más abajo).
+
+### Los schemas (Zod v4)
+
+```ts
+// AuthProvider — enum, fuente única del set de proveedores social.
+export const AuthProvider = z.enum(["google", "notion"]);
+export type AuthProvider = z.infer<typeof AuthProvider>;
+
+// SessionUser — subset seguro de `user` + linkedProviders derivado de `account`.
+export const SessionUser = z.object({
+  id: z.string(),
+  name: z.string(),
+  email: z.email(),
+  emailVerified: z.boolean(),
+  image: z.string().nullable(),
+  createdAt: z.iso.datetime(),
+  linkedProviders: z.array(AuthProvider),
+});
+export type SessionUser = z.infer<typeof SessionUser>;
+
+// SessionResponse — shape exacto que devuelve GET /me (T8).
+export const SessionResponse = z.object({
+  user: SessionUser,
+  session: z.object({
+    expiresAt: z.iso.datetime(),
+  }),
+});
+export type SessionResponse = z.infer<typeof SessionResponse>;
+```
+
+**Campos de `user` expuestos vs. omitidos (y por qué):**
+
+| Campo (tabla `user`, `packages/db/src/schema/auth.ts`) | ¿En `SessionUser`? | Razón |
+|---|---|---|
+| `id` | Sí | Es el tenant (`userId`), lo necesita el front. |
+| `name`, `email`, `emailVerified`, `image` | Sí | Listados explícitamente en el arch doc §6. |
+| `createdAt` | Sí | Listado explícitamente en el arch doc §6. |
+| `updatedAt` | **No** | El arch doc NO lo lista en el field-set de `SessionUser` (§6, punto 2). No es sensible; omitido por fidelidad estricta al doc, no por seguridad. Agregar después es un cambio aditivo, no breaking. |
+| (de `account`) `accessToken`/`refreshToken`/`idToken`/`accountId`/`scope` | **No** | Nunca se exponen — son las credenciales OAuth del proveedor (D3). Solo se deriva `linkedProviders: AuthProvider[]` (qué `providerId` tiene el usuario en sus filas `account`), nunca los tokens en sí. |
+| `password` (columna default de better-auth en `account`, siempre `null` en este proyecto — social-only) | **No** | Irrelevante (social-only, `emailAndPassword` nunca configurado, T3). |
+
+**`SessionResponse.session`:** deliberadamente minimal — solo `expiresAt` (para que el front sepa cuándo
+forzar re-auth). El arch doc lo deja abierto (`{ expiresAt; ... }`); decidí **no** agregar `token`,
+`ipAddress` ni `userAgent` de la tabla `session` — son datos de sesión server-side, exponerlos al
+cliente no aporta nada útil (el token ya vive en la cookie `httpOnly`, no tiene sentido devolverlo
+también en el body) y sería una superficie de fuga innecesaria. Documentado como decisión explícita, no
+como omisión accidental.
+
+**Por qué `z.iso.datetime()` para `createdAt`/`expiresAt`** (no `z.date()`): `SessionResponse` valida el
+**body JSON** real que `GET /me` devuelve por HTTP — JSON no tiene tipo `Date`, así que lo que de verdad
+llega es un string ISO serializado. `auth.$Infer.Session.user.createdAt` es un objeto `Date` en memoria
+(server-side), pero el contrato de respuesta HTTP debe validar lo que efectivamente viaja por la red.
+Confirmado contra el skill `zod` de este repo: `z.iso.datetime()` es la forma v4 (reemplaza
+`z.string().datetime()`, deprecado).
+
+### Test-first (rojo → verde)
+
+`packages/contracts/src/auth.test.ts`, 9 tests, `bun:test` (`describe`/`it`/`expect`), sin red ni DB:
+
+- `AuthProvider`: acepta `"google"`/`"notion"`; rechaza `"github"`.
+- `SessionUser`: acepta un usuario válido (incluye `linkedProviders: []` vacío); acepta `image: null`;
+  rechaza un objeto al que le falta un campo requerido (`email`); rechaza `linkedProviders` con un
+  provider desconocido (`"github"`) — casteado a `unknown` a propósito en el test, porque el objetivo es
+  probar el **rechazo en runtime** de un payload malformado tal como llegaría de la red, no un chequeo de
+  tipos en compile-time (que ya lo bloquea el propio `AuthProvider` en el tipo `SessionUser`).
+- `SessionResponse`: acepta el shape completo válido (`{ user, session }`); rechaza si falta el envelope
+  `session`; rechaza si el `linkedProviders` anidado del `user` trae un provider desconocido (`"slack"`).
+
+**Confirmación de rojo real:** corrí `bun test` con `auth.test.ts` escrito y `auth.ts` inexistente →
+`error: Cannot find module './auth'`, 0 pass / 1 fail antes de crear el schema.
+
+### Anti-deriva: el punto que **no** implementé tal como lo describe el arch doc — bloqueo real, señalado
+
+El arch doc (§6, "Anti-deriva") y `01-tasks.md` (T6, acceptance criteria) piden un **test type-level**
+de que `auth.$Infer.Session.user` es asignable a `SessionUser` — es decir, importar el tipo de sesión de
+`@ally/auth` (que depende de `better-auth` y `@ally/db`) dentro de `@ally/contracts`.
+
+Esto **choca directamente** con dos reglas explícitas de mi instrucción de tarea para T6: (1) `@ally/
+contracts` debe quedar **sin dependencia de `better-auth` ni de `@ally/db`** — debe seguir siendo liviano
+y consumible por el front (importar tipos de `@ally/auth`, aunque sea `import type`, crearía un edge de
+tipos hacia un package que trae `Bun.SQL`/drivers de Postgres, exactamente lo que se quiere evitar en un
+package que también consume `apps/web`); y (2) tengo prohibido tocar `packages/auth` en esta tarea (así
+que tampoco pude poner el assertion del lado inverso, en `@ally/auth` importando `@ally/contracts`, que
+habría sido la alternativa que respeta ambas reglas a la vez — dirección de dependencia `auth →
+contracts`, no al revés).
+
+**No lo resolví por mi cuenta silenciosamente.** En vez de violar una de las dos reglas explícitas (o
+inventar una tercera opción no pedida), dejo esto señalado explícitamente para decisión humana:
+
+- **Opción A (recomendada):** agregar el type-level assertion en `packages/auth` (p.ej.
+  `packages/auth/src/session-contract.test-d.ts` o similar) como una tarea siguiente/paralela — ya
+  depende de `better-auth` y puede importar `@ally/contracts` sin ciclos (`@ally/auth → @ally/contracts`
+  es una dirección nueva pero no rompe nada; hoy `@ally/auth → @ally/db` únicamente). Requiere tocar
+  `packages/auth`, fuera de mi alcance en T6 tal como me lo delimitaron (agregaría `@ally/contracts`
+  como devDependency de tipos de `@ally/auth`).
+- **Opción B:** aceptar que el anti-drift quede como disciplina manual (el `SessionUser` ya espeja
+  campo-a-campo lo verificado end-to-end en T5 contra Postgres real) y no agregar el test type-level.
+- **Opción C:** relajar la regla "sin dependencia" y permitir un `import type` puntual desde
+  `@ally/contracts` hacia `@ally/auth` solo en el archivo de test (nunca en `src/auth.ts`), aceptando el
+  edge de tipos a cambio del assertion. No lo hice porque la instrucción fue explícita y tajante en
+  contra de esto.
+
+Todo lo demás de T6 (los tres schemas Zod, sus tipos, el barrel, y los 9 tests runtime pedidos
+explícitamente en mi instrucción de tarea) está implementado y verde.
+
+### Contratos expuestos (para T7/T8 y futuros LLMs)
+
+- `import { AuthProvider, SessionUser, SessionResponse } from "@ally/contracts"` — schemas Zod +
+  `z.infer` types. `GET /me` (T8) debe devolver exactamente el shape de `SessionResponse` (usar
+  `SessionResponse.parse(...)` o construir el objeto y validar en su propio test contra este schema).
+- **`linkedProviders`** en `SessionUser` es responsabilidad de quien construya la respuesta (T8): se
+  deriva agrupando las filas `account` del usuario por `providerId` (columna `packages/db/src/schema/
+  auth.ts`) y mapeando a `AuthProvider[]` — este package solo valida el shape resultante, no lo calcula.
+- **Nada de `@ally/contracts` importa `better-auth`/`@ally/db`/Drizzle** — sigue siendo consumible desde
+  `apps/web` sin arrastrar código Bun-específico.
+
+### Verificación ejecutada (resultados reales)
+
+```bash
+cd packages/contracts
+bun test            # 9 pass, 0 fail, 11 expect() calls
+bun x tsc --noEmit   # limpio (exit 0)
+
+cd ../../apps/api
+bun test             # 1 pass (sin cambios, no tocado en T6)
+
+cd ../../packages/db
+bun test             # 1 pass (sin cambios, no tocado en T6)
+```
+
+`git status --short` tras T6: solo `packages/contracts/src/index.ts` modificado +
+`packages/contracts/src/auth.ts`/`auth.test.ts` sin trackear. Nada más — no toqué `packages/auth`,
+`apps/api`, `apps/web`, `apps/landing`, ni `packages/db`.
+
+### Decisiones/trade-offs (resumen)
+
+- **`z.iso.datetime()` para fechas** — el contrato valida el body JSON HTTP real, no el objeto `Date`
+  en memoria de better-auth.
+- **`session` minimal (`{ expiresAt }`)** — decisión explícita de no exponer `token`/`ipAddress`/
+  `userAgent`, aunque el arch doc dejaba la puerta abierta con "`...`".
+- **`updatedAt` omitido de `SessionUser`** — fidelidad estricta al field-set que lista el arch doc, no
+  una decisión de seguridad (no es sensible).
+- **Anti-drift type-level test NO implementado** — bloqueo real por instrucciones contradictorias
+  (ver sección de arriba); señalado explícitamente en vez de decidir unilateralmente.
+
+### Confirmación explícita de scope
+
+**Me detuve antes de T7.** No se montó nada en Hono/`apps/api` (sin rutas `/api/auth/*`, sin
+`src/middleware/session.ts`, sin `require-auth.ts`, sin `/me`). No se tocó `packages/auth` ni
+`packages/db`. No se tocó `apps/web`/`apps/landing`.
+
 ## Estado y próximos pasos
 
-**Detenido intencionalmente después de T5**, por instrucción explícita, para revisión humana antes de
-continuar con T6 (contratos de sesión en `@ally/contracts`: `AuthProvider`, `SessionUser` con
-`linkedProviders`, `SessionResponse`). No se tocó ningún archivo de `packages/contracts`,
-`apps/web`/`apps/landing`.
+**Detenido intencionalmente después de T6**, por instrucción explícita, para revisión humana antes de
+continuar con T7 (montar better-auth en Hono + middleware de sesión) y T8 (`requireAuth` + `GET /me`).
+
+**Punto que requiere decisión humana antes de seguir (ver sección T6 arriba, "Anti-deriva"):** el
+type-level assertion `auth.$Infer.Session.user` → asignable a `SessionUser`, pedido por el arch doc,
+no se implementó por un choque real entre "no tocar `packages/auth`" y "sin dependencia de better-auth/
+`@ally/db` en `@ally/contracts`". Recomiendo Opción A (agregar el assertion en `packages/auth`, que ya
+depende de `better-auth` y puede importar `@ally/contracts` sin ciclos) como un paso explícito, posible
+incluso antes o junto con T7.
 
 Infra de T1 (`docker compose`) sigue corriendo, con las 4 tablas de auth migradas (T4) y el adapter ya
 cableado contra ellas (T5) — confirmar que sigue "healthy" (`docker compose ps`) antes de continuar; si
 no, `docker compose up -d`.
 
-**Nota para T6 (o quien retome):** el shape a espejar en `SessionUser`/`SessionResponse` es
-`auth.$Infer.Session` (exportado como `type Session` desde `packages/auth/src/index.ts`, T3) — ya
-probado extremo a extremo contra Postgres real en T5, así que T6 puede confiar en que ese shape es el
-que de verdad devuelve `auth.api.getSession` en producción, no solo lo que la config declara.
-
-**Prerrequisito externo que sigue pendiente** (no bloquea T6, sí bloquea el E2E real de T7 en
+**Prerrequisito externo que sigue pendiente** (no bloquea T6/T7, sí bloquea el E2E real de T7 en
 adelante): registrar las apps OAuth de Google y Notion (`*_CLIENT_ID`/`*_CLIENT_SECRET` reales,
 redirect URIs `http://localhost:3000/api/auth/callback/{google,notion}`).
