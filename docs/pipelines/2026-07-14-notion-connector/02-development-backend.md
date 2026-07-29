@@ -1168,3 +1168,292 @@ todo `apps/api/src/connectors/`; modificado: `apps/api/app.ts`, `apps/api/packag
 - Un `app.onError` centralizado (hono-bun skill, punto 7-9) no existe todavía en `app.ts` — el 500 que
   produce hoy un fallo de `exchangeCode`/DB es el manejo default de Hono, no uno curado. Fuera de alcance
   de T7 pero anotado como mejora cross-cutting razonable para cuando se toque `app.ts` de nuevo.
+
+---
+
+## T8 — Descubrimiento de materias (`listTopLevel` real + `discoverSubjects` + `POST /sync`)
+
+**Estado:** implementado, test-first, `bun test` completo de `apps/api` en verde (73 pass / 0 fail / 166
+expect() calls, corrido dos veces para confirmar idempotencia) y `tsc --noEmit` en verde. **NO commiteado**
+— instrucción explícita del coordinador (T1–T7 ya están commiteados por el usuario en
+`feat/notion-connector`; los commits los maneja el usuario, no yo).
+
+**Nota de contexto de versionado:** desde T7, el usuario commiteó T1–T7 en la rama `feat/notion-connector`
+(6 commits). Verifiqué el estado real de la rama antes de empezar (`git log`, `git status`) en vez de asumir
+continuidad de sesión.
+
+### Qué se hizo
+
+- **Editado** `apps/api/src/connectors/notion/client.ts` — reemplaza el stub de `listTopLevel` (T7) por la
+  implementación real: paginación de `POST /v1/search`, expansión de databases (`data_source`) vía
+  `POST /v1/data_sources/{id}/query`, throttle ~3rps, reintento acotado en 429 (`Retry-After`), hook de
+  refresh en 401.
+- **Editado** `apps/api/src/connectors/notion/client.test.ts` — 11 tests nuevos para `listTopLevel`,
+  reemplazando el único test "stub" de T7 (ya no aplica, `listTopLevel` está implementado).
+- **Nuevo** `apps/api/src/connectors/notion/discover.ts` + `discover.test.ts` — `discoverSubjects`, función
+  **pura**, con sus tests (11 casos, sin DB).
+- **Editado** `apps/api/src/connectors/notion/routes.ts` — nuevo endpoint
+  `POST /:userConnectorId/sync` (bajo `requireAuth`, ya montado por T7 en `/api/connectors/notion`).
+- **Editado** `apps/api/src/connectors/notion/routes.test.ts` — nuevo describe block
+  `POST /:userConnectorId/sync (T8)` (13 tests), separado del describe de T7 (seed propio).
+
+Ningún otro archivo tocado. Sin enumeración de contenido interno/bloques (slice de embeddings), sin
+jobs/Redis, sin IA, sin `apps/web`, sin endpoints de lectura/desconexión (T9).
+
+### `listTopLevel`: verificado contra Context7, no de memoria
+
+Antes de escribir, confirmé vía Context7 (`developers.notion.com`) el estado **real** de la API bajo
+`Notion-Version: 2026-03-11` (la ya fijada en T7) — y encontré una discrepancia real con la letra literal
+de la task doc/arch doc, que databan de antes de la migración de la API de Notion del **2025-09-03**:
+
+- **La task doc dice "filtro `object ∈ {page,database}`"**, pero en la versión de API ya fijada, `POST
+  /v1/search` **ya no devuelve objetos `database` crudos** — devuelve objetos **`data_source`** (Notion
+  introdujo "data sources" como la unidad direccionable dentro de una database, porque ahora una database
+  puede tener múltiples data sources). Un `data_source` trae su propio `parent: {type:"database_id",...}`
+  **y** un campo de conveniencia `database_parent` (el padre del padre — el padre de la *database*), que es
+  exactamente lo que hace falta para detectar "esta database está compartida en la raíz del workspace" **sin
+  una segunda llamada** para traer el objeto `database`.
+- Decisión: implementar contra `data_source` (lo que la API realmente devuelve hoy), no contra `database`
+  (el término de la task doc, que describe el mismo concepto de producto pero con vocabulario de una
+  versión de API anterior). Documentado inline en `NotionDataSourceObject` y en el comment de
+  `listTopLevel`. Mismo criterio que en T2/T3/T4/T5 (cuando la fuente más específica/verificada difiere de
+  un resumen, gana la fuente verificada) — acá la fuente es la API real, no un doc.
+- **No se filtra por `filter.value` en el `POST /v1/search`** — se pide sin filtro y se clasifica del lado
+  del cliente (`object === "page" | "data_source"`). Razón: `filter.value` en esta versión de la API acepta
+  un solo valor a la vez (`"page"` **o** `"data_source"`, no ambos), lo que forzaría dos streams de cursor
+  independientes (una paginación por tipo) para lograr lo mismo que un único stream sin filtro seguido de
+  una clasificación trivial en memoria — más simple, mismo resultado.
+- **Paginación**: `start_cursor`/`page_size` en el request body, `has_more`/`next_cursor` en la respuesta —
+  confirmado exactamente como lo esperaba la task doc (esta parte no cambió con la migración).
+- **Extracción de título**: el nombre de la propiedad-título de una page varía por schema ("Title", "Name",
+  "title", ...) — solo su `type: "title"` está garantizado. `extractPageTitle` busca la property con
+  `type==="title"` y toma `.title[0]?.plain_text`. Para un `data_source`, el título vive directo en
+  `data_source.title[0].plain_text` (no anidado en `properties`).
+
+### Fase 1 (buffer) vs Fase 2 (streaming) — por qué las dos
+
+`listTopLevel` es un `AsyncIterable<DiscoveredSubject>` (interfaz ya fijada en T5), pero internamente hace
+dos cosas con estrategias distintas:
+1. **Fase 1 (Search top-level): bufferea todo en memoria** antes de yield-ear nada. Necesario porque el
+   heurístico de `possiblyNested` (arch §2.5, "1 top-level con muchos hijos-página") es una propiedad
+   **global** — no se puede decidir mirando una sola página de resultados aislada, hace falta haber visto
+   **todo** el conjunto top-level para saber si "hay exactamente 1 candidato top-level en total." El
+   conjunto esperado acá es chico (lo que el alumno compartió, no todo el workspace), así que bufferear es
+   aceptable.
+2. **Fase 2 (expansión de filas de cada database top-level): yield progresivo**, página por página, a
+   medida que llegan. Acá el volumen puede ser grande (cientos de filas), así que bufferear todo sería la
+   decisión equivocada.
+
+`discoverSubjects` (el consumidor puro) de todos modos recibe la lista **completa** materializada
+(el endpoint hace `for await` completo antes de llamar a la función pura) — así que el streaming de la Fase
+2 es una optimización de memoria/latencia de la Fase de descubrimiento, no algo que cambie el contrato de
+`discoverSubjects` (que siempre opera sobre el conjunto ya completo, coherente con lo que necesita para
+calcular soft-deletes).
+
+### `nodeType` de una fila expandida: `"database"`, no `"page"` (decisión explícita)
+
+Una fila de una database, como objeto crudo de Notion, **es** técnicamente un `"page"`. Aun así, tagueé
+`DiscoveredSubject.nodeType = "database"` para las filas expandidas (no `"page"`). Razón: `subject.node_type`
+existe para que una capa futura distinga proveniencia — "esta materia vino de una page compartida
+directamente" vs "esta materia vino de una fila de una database compartida" (la arch doc llama a esto
+"regla sub-1" explícitamente, la única razón real por la que `node_type` necesita los dos valores
+`page`/`database` en absoluto, dado que el contenedor database/data_source en sí **nunca** se convierte en
+un `DiscoveredSubject** propio — solo sus filas). Es una decisión de criterio ante una ambigüedad genuina
+en los docs fuente (ninguno especifica explícitamente esto letra por letra); documentada inline en el
+comment de la Fase 2 en `client.ts`.
+
+### Throttle, 429, y el hook de 401/refresh
+
+- **Throttle**: gate de intervalo mínimo (`minRequestIntervalMs`, default 334ms ≈ 3rps) antes de cada
+  request real a Notion (tanto para páginas de Search como para páginas de filas de database).
+  **Inyectable** (`minRequestIntervalMs`/`sleepFn`), igual que `fetchFn` — en producción usa valores reales
+  (throttle real + `setTimeout` real); los tests pasan `minRequestIntervalMs: 0` (o un `sleepFn` que
+  registra llamadas sin esperar de verdad) para no volver la suite lenta, mismo patrón de seam ya
+  establecido para `fetchFn` en T7.
+- **429**: reintento acotado (`maxRetries`, default 3) honrando `Retry-After` (Context7-verificado: entero
+  en segundos), con un techo (`MAX_RETRY_AFTER_SECONDS=30`) para que un `Retry-After` mal configurado nunca
+  cuelgue un sync indefinidamente ("backoff acotado", tal como pide la task doc). Agotados los reintentos,
+  lanza un error claro mencionando "429"/rate limit.
+- **401 + refresh**: si Notion devuelve 401, y las credenciales tienen `refreshToken`, se intenta
+  `this.refresh(credentials)` (llamando al método sibling del mismo objeto connector) — pero `refresh`
+  sigue siendo el stub de T7 (lanza "not implemented", la política de rotación es una decisión de producto
+  abierta, arch §9 pregunta 5). El resultado práctico hoy: un 401 con `refreshToken` presente falla con un
+  mensaje que menciona el intento de refresh (no un 401 crudo silencioso); un 401 sin `refreshToken` falla
+  con un mensaje que menciona 401/unauthorized directamente, sin intentar nada. El *hook* ya está
+  cableado — el día que `refresh` deje de ser un stub, esto empieza a funcionar sin tocar `listTopLevel`.
+  No me bloqueé en esto, tal como autorizaba la task.
+
+### `discoverSubjects`: firma y por qué es pura
+
+```ts
+export interface ExistingSubject {
+  id: string;
+  externalId: string;
+  deletedAt: Date | null;
+}
+
+export interface SubjectUpsertPlanEntry {
+  externalId: string;
+  externalParentId: string | null;
+  nodeType: NodeType;
+  name: string; // fallback "Untitled" ya aplicado
+}
+
+export interface SyncPlan {
+  upserts: SubjectUpsertPlanEntry[];
+  deleteIds: string[];
+  warnings: string[];
+}
+
+export function discoverSubjects(params: {
+  discovered: DiscoveredSubject[];
+  existing: ExistingSubject[];
+}): SyncPlan
+```
+
+**Por qué es pura:** cero I/O (nada de `fetch`, nada de `db.*`) — recibe **datos ya materializados**
+(`discovered`, la lista completa que produjo `listTopLevel`; `existing`, filas `subject` ya leídas de la
+DB por el caller) y devuelve **una decisión** (`SyncPlan`), sin ejecutarla. Esto es exactamente lo que la
+task pide para reutilización futura por un worker (arch §5.7: la lógica de descubrimiento se escribe como
+función pura "para que un worker la reuse cuando llegue el trabajo async real"). Los efectos (insertar,
+actualizar, soft-deletar) los aplica el endpoint (`routes.ts`), no esta función.
+
+**Decisiones de diseño dentro de la función pura:**
+- **`upserts` es un entry por CADA candidato descubierto, siempre** — sea nuevo, ya activo, o reviviendo
+  uno soft-deleted. La función pura **no distingue** insert-vs-update; eso lo decide la capa de DB con un
+  `ON CONFLICT (user_connector_id, external_id) DO UPDATE` real (aprovechando la constraint de T4). Mantiene
+  la función enfocada en una sola cosa: "mapear candidatos descubiertos a cómo debería verse la fila."
+- **`deleteIds` solo incluye subjects actualmente activos** (`deletedAt === null`) que no aparecieron en
+  `discovered` — uno ya soft-deleted que sigue sin aparecer no se re-marca (no hay nada que cambiar).
+- **El fallback `"Untitled"`** (follow-up dejado en T4) se aplica acá: `subject.name` es `NOT NULL` (T4)
+  pero `DiscoveredSubject.title` puede ser `null` — `discoverSubjects` es la capa de persistencia-planning,
+  el lugar correcto para resolver esa discrepancia entre el contrato de wire (T1, sigue nullable a
+  propósito) y la columna de DB.
+- **Los warnings de `possiblyNested`** se generan acá (leyendo el flag ya calculado por `listTopLevel`,
+  que es el único lugar con visibilidad sobre el conjunto completo sin filtrar de Notion) — `discoverSubjects`
+  en sí mismo **no podría** calcular ese heurístico ni queriendo, porque solo ve candidatos ya filtrados a
+  top-level.
+- **Verificado que es pura de verdad** con un test explícito: llamarla dos veces con el mismo input produce
+  un resultado deep-equal.
+
+### El endpoint `POST /:userConnectorId/sync`
+
+Flujo: valida ownership → lee credenciales del `SecretStore` → `for await` completo de `listTopLevel` →
+lee subjects existentes de DB → `discoverSubjects` (pura) → aplica el plan en una transacción → devuelve
+`SyncResult` (contrato de T1, validado con `.parse()` antes de responder, mismo patrón que `me.ts` con
+`SessionResponse`).
+
+**Ownership: 404, no 403 (decisión explícita, ya justificada por la propia task doc).** Un id inexistente,
+un id de otro usuario, y un id **ya desconectado** los tres devuelven el mismo 404 genérico
+(`{error:"Not found"}`) — indistinguibles entre sí. Un 403 filtraría "sí, este id existe, pero no es tuyo" a
+cualquier usuario autenticado que adivine/enumere ids ajenos — exactamente lo que una frontera de
+tenant-isolation no debe filtrar. Incluí el caso "ya desconectado" en el mismo bucket porque "sync" no es
+una operación definida sobre una conexión ya cerrada (T9 es dueño de la semántica de reconexión/desconexión,
+no este endpoint) — decisión mía, no pedida explícitamente, documentada inline.
+
+**Bug real encontrado y arreglado:** un `userConnectorId` mal formado (no-UUID) pasado directo a
+`eq(uc.id, userConnectorId)` sobre una columna `uuid` hace que **Postgres tire un error crudo de cast de
+tipo** (500), no "no encontrado" (404) — un side-channel que filtraría "esto ni siquiera tiene forma de
+UUID" de forma distinta a "no existe"/"no es tuyo". Arreglado con una validación de formato (`UUID_PATTERN`)
+**antes** de tocar la DB, devolviendo el mismo 404 genérico. Verificado con un test dedicado
+(`"not-a-uuid"` → 404, no 500).
+
+### `sync_cursor`: qué se guarda y por qué es limitado
+
+Se guarda el **máximo `last_edited_time`** (string ISO) visto entre todos los candidatos descubiertos en
+ese sync run — leído del `raw.last_edited_time` que `listTopLevel` adjunta a cada `DiscoveredSubject`. **No
+se usa para nada todavía**: cada sync sigue siendo un re-descubrimiento completo (`POST /v1/search` sin
+filtro de fecha). Es una marca de agua de solo-escritura, documentada así en el comment del endpoint —
+sienta la base para una futura mejora incremental (ordenar el Search por `last_edited_time` descendente y
+cortar temprano cuando `last_edited_time <= cursor`) sin requerir un cambio de schema cuando llegue. Si no
+se descubrió nada en un run, `sync_cursor` se deja sin tocar (no se pisa con vacío). Esto sigue al pie la
+limitación que arch §3.3 ya documentó ("Notion no tiene delta token real").
+
+### Test-first (rojo real, dos veces)
+
+- **`discover.test.ts`**: escrito antes que `discover.ts`; confirmado `Cannot find module './discover'`
+  antes de implementar.
+- **`client.test.ts`** (sección `listTopLevel`): reemplacé el test del stub de T7 por 11 tests nuevos;
+  confirmado rojo real corriendo contra el stub existente (fallaban con el mensaje "not implemented yet —
+  see T8" en vez de las aserciones reales) antes de implementar.
+- **`routes.test.ts`** (describe `POST /:userConnectorId/sync`): escrito antes de agregar el endpoint;
+  confirmado 404 en todos los casos (ruta inexistente) antes de implementar.
+
+### Resultado de `bun test` — `apps/api` completo
+
+```
+cd apps/api
+bun run typecheck   → limpio
+bun test             → 73 pass / 0 fail / 166 expect() calls (9 archivos)
+```
+
+Corrido dos veces seguidas — mismo resultado ambas veces (idempotencia de los tests de DB confirmada).
+Verificado por conteo directo en Postgres tras la suite: `0` filas `t7-%`/`t8-%` en `user`, `0` en
+`user_connector`/`subject`/`connector_secret`, `connector` sigue en `1` fila (seed de T2, intacto).
+
+**Lista de casos de test — `client.test.ts` (`listTopLevel`, 11 nuevos):**
+1. Pagina Search en 2+ páginas y devuelve solo top-level (excluye child page anidada).
+2. Expande filas de un `data_source` top-level (`nodeType=database`, `externalParentId=id del
+   data_source`).
+3. `possiblyNested=true` cuando hay exactamente 1 top-level con 2+ hijos-página.
+4. `possiblyNested=false` cuando hay más de 1 candidato top-level (aunque uno tenga hijos).
+5. Título vacío → `title: null` (el fallback "Untitled" se aplica después, en `discoverSubjects`).
+6. Throttle: `sleepFn` se invoca con una espera > 0 entre requests sucesivas.
+7. 429 con `Retry-After` → reintenta y completa (verifica que se esperó exactamente 2000ms).
+8. 429 repetido agota los reintentos → error claro mencionando 429/rate limit.
+9. Error no-2xx no-429 (500) → error claro mencionando el status.
+10. 401 con `refreshToken` → intenta refresh (stub) → error menciona "refresh".
+11. 401 sin `refreshToken` → error menciona 401/unauthorized, sin intentar refresh.
+
+**`discover.test.ts` (11 tests, sin DB):** upsert por cada candidato; fallback "Untitled" con título nulo;
+mantiene título real; preserva `nodeType`/`externalParentId`; no planea delete de un subject que sigue
+apareciendo; planea soft-delete de uno activo que desapareció; no re-planea delete de uno ya
+soft-deleted; revive un soft-deleted que reaparece (sigue siendo upsert, sin delete); warning por
+`possiblyNested` sin bloquear el plan; sin warnings cuando nada está flageado; pureza (mismo input dos
+veces → mismo output).
+
+**`routes.test.ts` (describe `POST /:userConnectorId/sync`, 13 tests, contra Postgres real):**
+1. Search de 2 páginas → 2 materias persistidas, `topLevelSeen`/`subjectsUpserted` correctos.
+2. Database top-level → filas persistidas como `subject` (`nodeType=database`).
+3. Re-sync idempotente: misma materia dos veces seguidas → sigue habiendo **1 sola fila**.
+4. Materia ausente en el 2º sync → `deleted_at` seteado (confirmado `subjectsDeleted:1` en la respuesta
+   y `deleted_at IS NOT NULL` en DB); materia que reaparece en el 3er sync → revive (`deleted_at` vuelve a
+   `NULL`, no se duplica, `name` refleja el título nuevo).
+5. Título vacío en Notion → `subject.name = "Untitled"` persistido.
+6. `possiblyNested` → aparece exactamente 1 warning mencionando el título del top-level.
+7. Sync de un `user_connector` de otro usuario → 404.
+8. Sync de un id inexistente → 404.
+9. Sync de un id mal formado (no-UUID) → 404 (no 500 crudo de Postgres).
+10. Sync sin sesión → 401 (mismo comportamiento que cualquier otra ruta detrás de `requireAuth`).
+
+**Nota:** no dupliqué un test de 429 a nivel de endpoint — ya está cubierto en profundidad y rápido en
+`client.test.ts` (2 casos: honra `Retry-After`, agota reintentos). Un test de 429 a nivel `routes.test.ts`
+solo repetiría la misma cobertura con latencia real de `Retry-After` agregada sin ganar nada; decisión
+explícita para no inflar el tiempo de la suite sin beneficio.
+
+### Fuera de alcance (respetado, no tocado)
+
+- Enumerar contenido interno/bloques de una page (slice de embeddings) — nunca se llama a
+  `GET /v1/blocks/{id}/children` en ningún lado.
+- Jobs/Redis (D-C, arch §5.7) — sync sigue siendo sincrónico, tal como decidido.
+- IA — nada.
+- `apps/web` — no tocado.
+- Endpoints de lectura (`/subjects/candidates`, `GET /api/connectors`) y desconexión (`DELETE`) — T9.
+
+### Commit
+
+**No se commiteó nada.** Working tree: modificado `apps/api/src/connectors/notion/client.ts`,
+`client.test.ts`, `routes.ts`, `routes.test.ts`; nuevo `apps/api/src/connectors/notion/discover.ts`,
+`discover.test.ts`. El usuario/coordinador maneja los commits en `feat/notion-connector`.
+
+### Follow-ups para T9
+
+- **T9** (`GET /subjects/candidates`, `GET /api/connectors`, `DELETE`) puede reusar el mismo patrón de
+  ownership 404 (id inexistente/ajeno → mismo 404 genérico) y la misma validación `UUID_PATTERN` para
+  cualquier path param de tipo `uuid`.
+- El campo `sync_cursor` queda escrito pero sin consumidor — si T9 o un futuro slice quiere mostrar "última
+  sincronización" en la UI, `user_connector.last_synced_at` (un timestamp real) es el campo correcto para
+  eso, no `sync_cursor` (que es un watermark interno, no pensado para mostrarse).
+- Si algún día se implementa `refresh` de verdad (arch §9 pregunta 5), el hook de 401 en `listTopLevel` ya
+  está cableado — no debería hacer falta tocar `client.ts` de nuevo, solo reemplazar el cuerpo de
+  `refresh`.
