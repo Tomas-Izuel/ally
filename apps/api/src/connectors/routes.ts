@@ -1,15 +1,15 @@
-import { eq, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 
-import type { DiscoveredSubject } from "@ally/connector-core";
 import { createDevSecretStore } from "@ally/connector-core";
 import { ConnectorSummary, SubjectCandidate, SubjectCandidatesResponse, SyncResult } from "@ally/contracts";
 import { db, schema } from "@ally/db";
 
 import { requireAuth, type AuthVariables } from "../middleware/require-auth";
-import { discoverSubjects } from "./notion/discover";
+import { connectorDeps } from "./deps";
 import { findOwnedUserConnector } from "./ownership";
 import { resolveConnector } from "./registry";
+import { syncConnectorSubjects } from "./sync.service";
 
 /**
  * Connector-agnostic endpoints (T9, arch §5.1) — mounted at `/api/connectors` by `app.ts`. Cut
@@ -98,99 +98,17 @@ export const connectorsRoutes = new Hono<{ Variables: AuthVariables }>()
     return c.json(summaries, 200);
   })
   .post("/:userConnectorId/sync", async (c) => {
-    const userId = c.get("userId");
-    const userConnectorId = c.req.param("userConnectorId");
+    // Thin handler (ADR 04 §6/R2): all orchestration + the transaction live in the Hono-free
+    // `syncConnectorSubjects` service (reusable by a future job worker). Ownership failures throw
+    // `NotFound` inside the service and are mapped to 404 by `app.onError` — no status branching
+    // here. The route's only jobs: take validated inputs and map the domain result to the wire
+    // contract (`SyncResult.parse`).
+    const result = await syncConnectorSubjects(
+      { userConnectorId: c.req.param("userConnectorId"), userId: c.get("userId") },
+      connectorDeps,
+    );
 
-    // Same active-only ownership rule as disconnect: syncing an already-disconnected connection
-    // isn't a defined operation (404, not a no-op 200) — there's nothing live to discover against.
-    const userConnector = await findOwnedUserConnector({ userConnectorId, userId, requireActive: true });
-    if (!userConnector) {
-      return c.json({ error: "Not found" }, 404);
-    }
-
-    // Dispatch by kind (T9): resolveConnector throws for an unmapped kind, which is an impossible
-    // state today (only "notion" is seeded, T2) — that throw propagates as a 500, correctly, since
-    // it isn't something the caller did wrong.
-    const connector = resolveConnector(userConnector.kind);
-
-    const secretStore = createDevSecretStore({ db });
-    const credentials = await secretStore.get(userConnector.credentialsRef);
-
-    const discovered: DiscoveredSubject[] = [];
-    let latestEditedTime: string | undefined;
-    for await (const candidate of connector.listTopLevel(credentials)) {
-      discovered.push(candidate);
-      const editedTime = (candidate.raw as { last_edited_time?: string } | undefined)?.last_edited_time;
-      if (editedTime && (!latestEditedTime || editedTime > latestEditedTime)) {
-        latestEditedTime = editedTime;
-      }
-    }
-
-    const existingRows = await db.query.subject.findMany({
-      where: (subjectTable, { eq: eqCol }) => eqCol(subjectTable.userConnectorId, userConnectorId),
-      columns: { id: true, externalId: true, deletedAt: true },
-    });
-
-    // Pure planning (T8): no I/O happens inside discoverSubjects — see its doc comment for why
-    // that matters (reusable by a future async worker, arch §5.7).
-    const plan = discoverSubjects({ discovered, existing: existingRows });
-
-    await db.transaction(async (tx) => {
-      for (const entry of plan.upserts) {
-        await tx
-          .insert(schema.subject)
-          .values({
-            userId,
-            userConnectorId,
-            externalId: entry.externalId,
-            externalParentId: entry.externalParentId,
-            nodeType: entry.nodeType,
-            name: entry.name,
-            lastSyncedAt: new Date(),
-            deletedAt: null,
-          })
-          .onConflictDoUpdate({
-            target: [schema.subject.userConnectorId, schema.subject.externalId],
-            set: {
-              name: entry.name,
-              nodeType: entry.nodeType,
-              externalParentId: entry.externalParentId,
-              deletedAt: null,
-              lastSyncedAt: new Date(),
-            },
-          });
-      }
-
-      if (plan.deleteIds.length > 0) {
-        await tx
-          .update(schema.subject)
-          .set({ deletedAt: new Date() })
-          .where(inArray(schema.subject.id, plan.deleteIds));
-      }
-
-      // Notion has no real delta/incremental token (arch §3.3) — `sync_cursor` is written here as
-      // an advisory watermark only (the max `last_edited_time` seen this run), NOT consulted by
-      // this endpoint to filter anything: every sync is a full re-discovery. It's stored so a
-      // future incremental-search enhancement (sorting Search by last_edited_time descending and
-      // stopping once a row's last_edited_time <= cursor) has something to read without a schema
-      // change. Left untouched when nothing was discovered, rather than overwritten with nothing.
-      await tx
-        .update(schema.userConnector)
-        .set({
-          lastSyncedAt: new Date(),
-          ...(latestEditedTime ? { syncCursor: latestEditedTime } : {}),
-        })
-        .where(eq(schema.userConnector.id, userConnectorId));
-    });
-
-    const result = SyncResult.parse({
-      topLevelSeen: discovered.length,
-      subjectsUpserted: plan.upserts.length,
-      subjectsDeleted: plan.deleteIds.length,
-      warnings: plan.warnings,
-    });
-
-    return c.json(result, 200);
+    return c.json(SyncResult.parse(result), 200);
   })
   .delete("/:userConnectorId", async (c) => {
     const userId = c.get("userId");
