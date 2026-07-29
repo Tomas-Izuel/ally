@@ -1,12 +1,47 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { HTTPException } from "hono/http-exception";
 
 import { auth } from "@ally/auth";
 
 import { connectorsRoutes } from "./connectors/routes";
 import { notionConnectorRoutes } from "./connectors/notion/routes";
+import { DomainError, type DomainErrorCode } from "./lib/errors";
 import { sessionMiddleware, type SessionVariables } from "./middleware/session";
 import { health } from "./routes/health";
 import { me } from "./routes/me";
+
+// ADR 04 §5 — the single place that maps a domain error `code` to an HTTP status. Nothing else in
+// the app branches on error type: services/query functions throw `DomainError`s (Hono-free), routes
+// let them bubble, and this handler is the only translator to HTTP.
+const DOMAIN_ERROR_STATUS: Record<DomainErrorCode, 404 | 403 | 409 | 400> = {
+  NotFound: 404,
+  Forbidden: 403,
+  Conflict: 409,
+  DomainValidation: 400,
+};
+
+/**
+ * Central error handler (`app.onError`). Domain errors map to their status carrying `err.message`
+ * (services own that message — for `NotFound` it's the tenancy-safe default "Not found", never
+ * leaking existence). `HTTPException`s (e.g. `requireAuth`'s 401) pass through via their own
+ * response. Anything else is an unexpected bug/infra failure → generic 500 that never leaks the
+ * error's message or stack; logged server-side for observability.
+ */
+export function handleAppError(err: Error, c: Context): Response {
+  if (err instanceof HTTPException) {
+    return err.getResponse();
+  }
+  if (err instanceof DomainError) {
+    return c.json({ error: err.message }, DOMAIN_ERROR_STATUS[err.code]);
+  }
+  console.error("[app.onError] unhandled error:", err);
+  return c.json({ error: "Internal Server Error" }, 500);
+}
+
+/** Unmatched routes get the same tenancy-neutral `{error:"Not found"}` shape as a thrown NotFound. */
+export function handleNotFound(c: Context): Response {
+  return c.json({ error: "Not found" }, 404);
+}
 
 // Root app stays thin: one Hono instance per domain, mounted here.
 //
@@ -39,7 +74,9 @@ export const app = new Hono<{ Variables: SessionVariables }>()
   .route("/me", me)
   .route("/api/connectors", connectorsRoutes)
   .route("/api/connectors/notion", notionConnectorRoutes)
-  .on(["POST", "GET"], "/api/auth/*", (c) => auth.handler(c.req.raw));
+  .on(["POST", "GET"], "/api/auth/*", (c) => auth.handler(c.req.raw))
+  .onError(handleAppError)
+  .notFound(handleNotFound);
 
 // Exported for future end-to-end typed contracts (hc<AppType>(...)).
 export type AppType = typeof app;
