@@ -27,6 +27,7 @@
 | `ai-advisory.md` §6, eval 1 (reproducibilidad del juez) | 5 corridas del mismo par, σ(coverage) ≤ 5 pts | **S3** — no puede apoyarse en `temperature: 0`; el parámetro devuelve **400** |
 | `ai-advisory.md` §5 (costo por átomo) | ~$0.13 típico / ~$0.50–0.70 peor caso | **S1 + S3** — sube por la verificación per-ronda, y el ahorro por caché no está garantizado |
 | Modelo de planes (todo el pipeline) | todo el flujo detrás de un `hold` de créditos | **S4** — el juez pasa a ser gratuito y sin cobro |
+| `00-architecture.md` §4.7, entre steps 1 (`retrieve`) y 2 (`judge`) | el juez corre siempre después del retrieval | **S5** *(aditivo, no superseded)* — gate determinístico por `evidence_hash`: si la evidencia no cambió, el juez **no** corre |
 
 > **Trampa de numeración, sin enmienda:** `00-architecture.md` §6 usa **D‑7** para "Writeback (job separado)",
 > mientras que `docs/architecture/00-planning.md` usa **D7** para "umbral de completitud = 95". Son decisiones
@@ -173,6 +174,35 @@ Verificado contra la referencia de la API de Claude (no contra la cuenta AWS, qu
 Estratégicamente es coherente: el juez **es** el pitch de venta — mostrar el hueco gratis y cobrar por
 llenarlo. Pero mueve el juez de "costo detrás de un hold" a "costo sin cobro", y eso tiene seis consecuencias.
 
+### C0 — El costo del juez en free está **ACEPTADO** (decisión del usuario, 2026-07-29)
+
+> «Asumimos el costo del juez en free tier […] por más que el costo suba, es el modelo de negocio con el que
+> apuntamos a obtener permanencia de los usuarios y engancharlos al plan pago.»
+
+Decisión tomada, no re-litigar. El juez es el gancho de conversión y su COGS es un costo de adquisición
+explícito. **El `hold` de créditos no aplica al juez** — solo al completado.
+
+**Precisión sobre el volumen (la premisa "se dispara una vez" es parcialmente correcta):**
+
+- ✅ **Correcto:** el **×N del loop es del plan pago.** Las ~3 llamadas de juez por átomo que estima
+  `ai-advisory.md` §5 pertenecen al ciclo `generate ⇄ judge`, que free no ejecuta. Ese multiplicador no toca al
+  free tier.
+- ⚠️ **Pero el juez no corre una sola vez por átomo.** El path canónico `match_atoms` se re-ejecuta en cuatro
+  ocasiones y solo la primera es el baseline: (1) baseline al crear el átomo — una vez; (2) **cada subida de
+  material** (`embed_sources` → `match_atoms`); (3) **cada re-sync donde cambió el `content_hash` de la página**
+  (D5); (4) **nueva versión de syllabus** (D2 ⇒ se rehace todo).
+- 🎯 **Y (2)+(3) SON el mecanismo de retención que se está comprando.** El alumno vuelve, sube apuntes, edita en
+  Notion, ve moverse el coverage — eso es la permanencia, y es exactamente lo que dispara al juez. **El driver de
+  costo y el de engagement son el mismo eje.** No es una objeción al modelo: es que el volumen es proporcional a
+  la actividad real, no una constante por átomo. Dimensionar el forecast así.
+
+**Acotación que ya existe en el diseño:** la regla anti-loop a nivel **página** (E5) hace que si el alumno no
+editó, el re-sync **skipea la página entera** — no hay re-medición. El costo sigue actividad genuina, no polling.
+Esto acota (3) bastante más de lo que sugiere su enunciado.
+
+⇒ La palanca que falta es **S5** (gate de evidencia), no un cap de frecuencia. Un cap de frecuencia degradaría
+justamente el bucle de retención que se está pagando; el gate de evidencia no degrada nada.
+
 ### C1 — El free tier tiene **tres** centros de costo sin cobro, no uno
 
 | Job | Frecuencia | Costo | Acotado por |
@@ -181,10 +211,10 @@ llenarlo. Pero mueve el juez de "costo detrás de un hold" a "costo sin cobro", 
 | `embed_sources` | por material subido / editado | bajo por unidad, **volumen no acotado** | conducta del alumno |
 | `match_atoms` (**el juez**) | átomos × eventos de re-sync | **alto × frecuencia más alta ⇒ dominante** | **nada hoy** |
 
-El juez es la llamada **más frecuente de todo el sistema**: corre en el baseline de cada átomo, en cada subida
-de material y en **cada re-sync** — y el re-sync lo dispara el alumno editando en Notion, que no controlamos.
-**Ese es el costo no acotado del free tier.** El palanca primaria es cap de frecuencia de re-medición; la
-secundaria, cap de subjects.
+El juez es la llamada **más frecuente de todo el sistema** (ver C0 para las cuatro ocasiones en que se
+re-ejecuta). Con el costo ya aceptado (C0), la palanca **primaria** pasa a ser el **gate de evidencia de S5**
+—determinístico, sin trade-off de producto— y no un cap de frecuencia, que degradaría el propio bucle de
+retención. Cap de subjects queda como palanca secundaria (pregunta abierta 2).
 
 ### C2 — El modelo del juez debe ser **el mismo en free y en pago**. No negociable.
 
@@ -244,6 +274,48 @@ bloqueante para el free tier — con la corrección de **S3-1** sobre cómo medi
 
 ---
 
+## S5 — Gate de evidencia: no re-medir un átomo cuya evidencia no cambió
+
+**El problema.** Hoy, si el alumno edita **una** página de una materia, el re-sync marca esa página como sucia y
+se re-mide **todo átomo de la materia**. Pero el `coverage` de un átomo solo puede haber cambiado si cambió **su**
+evidencia. Con 40 átomos por materia, una edición de una página cuesta 40 llamadas de juez de las cuales
+típicamente 1–3 podían cambiar de resultado.
+
+**El gate.** Antes de llamar al juez, correr el retrieval (SQL + pgvector — barato, ya es el step 1 del pipeline)
+y hashear el resultado:
+
+```
+evidence_hash = sha256( join('|', ordered[ (chunk_id, chunk.content_hash) ] ) )
+```
+
+Si `evidence_hash` es **igual** al de la última medición de ese átomo ⇒ **no se llama al juez**, `atom.coverage` y
+`atom.status` quedan como están. Si difiere ⇒ se mide.
+
+**Por qué es correcto.** Tres casos al cambiar la página P:
+1. el átomo **citaba** un chunk de P ⇒ su evidencia cambió ⇒ el hash cambia ⇒ se mide. ✅
+2. no citaba P, pero los chunks nuevos de P **entran** en su top-k ⇒ el hash cambia ⇒ se mide. ✅
+3. no citaba P y los chunks de P **no entran** en su top-k ⇒ el coverage no puede haber cambiado ⇒ se skipea. ✅
+
+El caso 2 es el que obliga a correr el retrieval (no alcanza con mirar `atom_source`), y es justamente la parte
+barata: es una query vectorial, no una llamada a un LLM.
+
+**Propiedades.**
+
+- **Determinístico.** Cero trade-off de producto, cero diferenciación de plan, no degrada el bucle de retención
+  de C0 — a diferencia de un cap de frecuencia.
+- **Mismo idioma que el repo.** Es el patrón `content_hash` / `idempotency_key` / `agent_step.input_hash` aplicado
+  al retrieval. Nada conceptualmente nuevo.
+- **Hace el coverage estable.** No se re-mide lo que no cambió ⇒ desaparece el flapping fantasma, que era
+  exactamente el riesgo de confianza de **C6**. El gate no solo ahorra: mejora el producto.
+- **Aplica a los dos planes.** En free recorta el volumen dominante; en pago recorta el baseline de `match_atoms`
+  (no el loop, donde el borrador cambia cada ronda por definición y el hash cambia siempre).
+
+**Interacción con el loop (importante).** Dentro del loop el borrador candidato es parte del input del juez, así
+que el `evidence_hash` **siempre difiere** entre rondas y el gate nunca skipea — correcto, y hay que
+implementarlo así explícitamente para que el gate no rompa el loop.
+
+---
+
 ## E8 — Enmienda al data-model: capacidad de plan
 
 > Continúa la serie E1–E7 de [`docs/architecture/01-data-model.md`](../../architecture/01-data-model.md) §1.
@@ -275,6 +347,36 @@ entitlement de C4 antes del `hold`. No reescribo las tareas acá; queda como dep
 
 ---
 
+## E9 — Enmienda al data-model: `match_result.evidence_hash` (habilita S5)
+
+`match_result` gana:
+
+| col | tipo | constraints | rol |
+|-----|------|-------------|-----|
+| `evidence_hash` | text | NULL | hash del top-k ordenado `(chunk_id, chunk.content_hash)` que produjo **esta** medición |
+
+Regla de skip: computar el retrieval del átomo, hashear, comparar contra el `evidence_hash` del `match_result`
+más reciente. Iguales ⇒ no llamar al juez. *(Toda fila de `match_result` es canónica por E7a — los juicios
+intermedios del loop viven en `agent_step` y nunca entran acá, así que no hay que filtrar por fase.)*
+
+Nullable a propósito: las mediciones previas a esta enmienda no lo tienen, y `NULL` significa "no comparable ⇒
+medir" — degrada al comportamiento actual, nunca a un skip incorrecto.
+
+**Por qué en `match_result` y no en `atom`:** el hash pertenece a **una medición**, igual que `judge_model` y
+`judge_prompt_version`. Ponerlo en `atom` lo volvería un caché más que hay que invalidar a mano y rompería la
+comparación histórica. Mismo criterio que el architect usó para preferir `match_result` sobre
+`atom.coverage_detail jsonb` (E6).
+
+**Costo:** una columna nullable. `match_result` tampoco existe en código todavía (verificado: el schema solo
+tiene `auth.ts` y `connector.ts`), así que es spec, no migración.
+
+**Hay que definir junto con A1/A3 (`ai-advisor`):** el `k` del retrieval entra en el hash implícitamente. Si `k`
+cambia, todos los hashes cambian y se re-mide todo — comportamiento **correcto** (cambió el instrumento de
+retrieval), pero hay que saberlo: bumpear `k` es un evento de re-baseline, igual que bumpear
+`judge_prompt_version`.
+
+---
+
 ## Estado de las decisiones abiertas tras esta sesión
 
 | # | Decisión | Estado |
@@ -284,6 +386,8 @@ entitlement de C4 antes del `hold`. No reescribo las tareas acá; queda como dep
 | **D‑5** (provider) | **REABIERTA por S2** — hay una tercera y una cuarta opción sin evaluar; falta test de Bun | usuario + `ai-advisor` |
 | Alcance a aprobar (solo Fase A) | ABIERTA | usuario |
 | **S4** (juez free / completado pago) | **DECIDIDA** — con 5 preguntas de producto abiertas | usuario |
+| **S4/C0** (asumir el COGS del juez en free como costo de adquisición) | **DECIDIDA** — volumen re-dimensionado: no es constante por átomo, es proporcional a la actividad | usuario |
+| **S5** (gate de evidencia) + **E9** (`match_result.evidence_hash`) | PROPUESTAS — palanca primaria de costo, sin trade-off de producto | usuario |
 | **E8** (`plan.can_complete`) | PROPUESTA | usuario |
 | Model access de Claude en `445363793757` | SIN VERIFICAR — bloquea Fase C | trámite de consola |
 | T1–T4 del connector sin commitear ni revisar | PENDIENTE — pasar por `code-reviewer` antes de abrir este slice | — |

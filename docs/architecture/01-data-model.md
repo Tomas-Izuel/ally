@@ -49,6 +49,34 @@
 
 ---
 
+## Changelog de enmiendas — Rev 4 (2026-07-29)
+
+> Origen: pipeline del **flujo agéntico de completado**
+> ([`docs/pipelines/2026-07-29-agentic-completion-flow/`](../pipelines/2026-07-29-agentic-completion-flow/) —
+> `ai-advisory.md` §4, `00-architecture.md` §6.1 y `04-amendments.md` S1/S4/S5).
+> Las cuatro enmiendas **están aplicadas en las tablas de este documento**.
+
+| # | Estado | Cambio | Dónde |
+|---|--------|--------|-------|
+| **E7a** | ✅ APLICADA | `match_result` gana **`phase`** (`sync` \| `completion_final`) y **`job_id`**. *Decisión del architect: difiere del insumo del `ai-advisor` en el uso* — los juicios **intermedios** del loop **NO escriben `match_result`** (viven en `agent_step`), así el caché `atom.coverage` **no puede** corromperse, en vez de depender de que toda query recuerde filtrar. Por eso `phase` tiene **dos** valores, no tres. | §5 `match_result`, diagrama |
+| **E7b** | ✅ APLICADA | `atom_change` gana **`verification jsonb`** — audita **por qué** un completado no se escribió (contradicciones, precisión de citación). Barato y es lo que hace debuggeable el piso de confianza. | §5 `atom_change`, diagrama |
+| **E8** | ✅ APLICADA | `plan` gana **`can_complete boolean`**. Decisión de producto: **el juez (medición de coverage) es gratuito; el completado es del plan pago.** `max_credits = 0` **no** alcanza como gate: conflaciona "sin créditos este mes" (→ recargar) con "tu plan no lo incluye" (→ upgradear), que necesitan UX y error distintos. | §1 `plan`, §12, diagrama |
+| **E9** | ✅ APLICADA | `match_result` gana **`evidence_hash`** — hash del top-k que produjo la medición. Habilita el **gate de evidencia**: si la evidencia de un átomo no cambió, **no se llama al juez** y el coverage cacheado queda intacto. | §5 `match_result`, §8, §12 |
+
+### Nota de diseño sobre E8/E9
+
+- **`plan.can_complete` es una columna booleana, no `features jsonb`.** Hoy hay **exactamente una** capacidad
+  gateada; un jsonb invita a un framework de feature-flags que nadie pidió y que no se puede constrainear en SQL.
+  Si aparece una segunda capacidad, se promueve entonces. *(Mismo criterio que E6 usó para `atom.criteria jsonb`
+  —sin ciclo de vida propio ⇒ jsonb— aplicado en sentido inverso: dominio cerrado y consultado en el path de
+  autorización ⇒ columna.)*
+- **`evidence_hash` vive en `match_result`, no en `atom`.** Pertenece a **una medición**, igual que `judge_model`
+  y `judge_prompt_version`. En `atom` sería otro caché que invalidar a mano y rompería la comparación histórica.
+- Los **caps de metering** del free tier (subjects, frecuencia) **no se añaden todavía**: dependen de decisiones
+  de producto abiertas (ver [`03-pricing-and-plans.md`](./03-pricing-and-plans.md) §6). No inventar columnas antes.
+
+---
+
 ## Diagrama (Mermaid ER)
 
 > Vista de relaciones. `user_id` es el **tenant** y está desnormalizado en casi toda entidad (D4/P8);
@@ -99,6 +127,7 @@ erDiagram
         uuid id PK
         int max_credits
         int price_cents
+        bool can_complete "gate del completado (E8)"
         int version
         bool active
     }
@@ -203,10 +232,13 @@ erDiagram
     match_result {
         uuid id PK "D, audit por medición (E6)"
         uuid atom_id FK
+        uuid job_id FK "E7a"
+        enum phase "sync|completion_final (E7a)"
         enum status "absent|mentioned|present"
         numeric coverage
         text judge_model
         text judge_prompt_version
+        text evidence_hash "gate de evidencia (E9)"
         jsonb criteria_results
         jsonb missing_aspects
         ts matched_at
@@ -226,6 +258,7 @@ erDiagram
         uuid job_id FK
         text content
         numeric confidence
+        jsonb verification "por qué no se escribió (E7b)"
         int credits_used
         numeric coverage_before
         numeric coverage_after
@@ -274,6 +307,7 @@ create type job_status         as enum ('queued','running','succeeded','failed',
 create type credit_txn_kind    as enum ('topup','hold','commit','release','adjust');
 create type writeback_status   as enum ('pending','applied','failed','reverted');
 create type invoice_status     as enum ('open','paid','failed','refunded');
+create type match_phase        as enum ('sync','completion_final');  -- E7a (Rev 4): NO existe 'completion_iter' — los juicios intermedios viven en agent_step, no acá
 ```
 
 > Estos enums son la **fuente única** y se replican como Zod en `packages/schemas`.
@@ -316,10 +350,19 @@ create type invoice_status     as enum ('open','paid','failed','refunded');
 | price_cents | integer | NOT NULL |
 | currency | char(3) | NOT NULL default 'USD' |
 | billing_interval | text | NOT NULL check in ('monthly','yearly') |
+| can_complete | boolean | NOT NULL default **false** (**E8** — ¿este plan puede ejecutar `complete_atom` + `writeback`?) |
 | version | integer | NOT NULL default 1 |
 | active | boolean | NOT NULL default true |
 
 > `version`: al cambiar precio se crea fila nueva; los `user_plan` viejos apuntan a su versión contratada.
+
+> **E8 (Rev 4) — capacidad vs cantidad.** `max_credits` es una **cantidad**; `can_complete` es una **capacidad**.
+> Plan free = `price_cents = 0`, `max_credits = 0`, `can_complete = false`. El juez (medición de coverage) corre
+> en **todos** los planes; solo el completado está gateado. **No usar `max_credits = 0` como gate**: bloquearía
+> mecánicamente (sin créditos no hay `hold`) pero conflacionaría "te quedaste sin créditos" con "tu plan no lo
+> incluye" — necesitan mensaje y error distintos (`insufficient_credits` ≠ `plan_upgrade_required`), y haría
+> imposible dar completados de prueba en free. Ver §12 y
+> [`03-pricing-and-plans.md`](./03-pricing-and-plans.md).
 
 ### `user_plan` [DERIVADO]
 | col | tipo | constraints |
@@ -572,10 +615,13 @@ Constraints:
 | id | uuid | PK |
 | atom_id | uuid | NOT NULL, FK→atom(id) |
 | user_id | text | NOT NULL (tenant) |
+| job_id | uuid | NULL, FK→job(id) (**E7a** — qué job produjo la medición) |
+| phase | match_phase | NOT NULL default `'sync'` (**E7a** — `sync` \| `completion_final`) |
 | status | atom_status | NOT NULL (resultado de esta medición) |
 | coverage | numeric(5,2) | NULL (mismo invariante que `atom.coverage`) |
 | judge_model | text | NOT NULL (modelo/juez usado) |
 | judge_prompt_version | text | NOT NULL (versión del prompt/instrumento) |
+| evidence_hash | text | NULL (**E9** — hash del top-k que produjo esta medición, §8) |
 | criteria_results | jsonb | NULL (`[{key, score, note}]` por criterio de la rúbrica) |
 | missing_aspects | jsonb | NULL (qué falta para completar) |
 | matched_at | timestamptz | NOT NULL default now() |
@@ -585,6 +631,23 @@ Constraints:
 > `atom.coverage`/`status` = caché del `match_result` más reciente. Registra **el instrumento** (`judge_model`,
 > `judge_prompt_version`) para que una medición sea reproducible/comparable en el tiempo.
 > **⚠ Prompt/juez y rúbrica: diseño del `ai-advisor` (A3/A4) antes de implementar.**
+
+> **E7a (Rev 4) — `match_result` solo guarda mediciones canónicas.** Los juicios **intermedios** del loop de
+> completado (ronda 1..N sobre un borrador) **NO se insertan acá**: viven en `agent_step`. Por eso `phase` tiene
+> dos valores y no tres. El motivo es estructural, no de estilo: si los intermedios entraran, el caché
+> `atom.coverage` (= "el último `match_result`") pasaría a depender de que **toda** query recuerde filtrar por
+> `phase`, y una que se olvide publica el coverage de un borrador que quizá nunca se escribió. Excluyéndolos, el
+> caché **no puede** corromperse.
+
+> **E9 (Rev 4) — `evidence_hash` habilita el gate de evidencia.** El `coverage` de un átomo solo puede cambiar si
+> cambió **su** evidencia. Antes de llamar al juez se corre el retrieval (SQL + pgvector, barato) y se hashea el
+> top-k (§8); si el hash coincide con el de la última medición canónica ⇒ **no se llama al juez** y
+> `atom.coverage`/`atom.status` quedan intactos. Nullable a propósito: `NULL` = "no comparable ⇒ medir", así que
+> degrada al comportamiento actual y **nunca** a un skip incorrecto. Dos propiedades que importan: recorta el
+> costo dominante del free tier (§12) y **estabiliza el coverage** — no se re-mide lo que no cambió, así que
+> desaparece el flapping fantasma que erosiona la confianza del alumno.
+> **⚠ Dentro del loop de completado el gate NUNCA skipea**: el borrador candidato es parte del input del juez, así
+> que el hash difiere en cada ronda por definición. Implementarlo explícitamente así.
 
 ### `atom_source` [DERIVADO] — evidencia **CITADA por el juez** (E6, N:M)
 | col | tipo | constraints |
@@ -610,8 +673,9 @@ Constraints: `UNIQUE(atom_id, chunk_id, match_result_id)`.
 | atom_id | uuid | NOT NULL, FK→atom(id) |
 | user_id | uuid | NOT NULL (tenant) |
 | job_id | uuid | NULL, FK→job(id) |
-| content | text | NOT NULL (contenido generado) |
-| confidence | numeric(5,4) | NULL |
+| content | text | NOT NULL (contenido generado — **markdown canónico**; la serialización a bloques Notion / Docs es determinística y ocurre en el writeback) |
+| confidence | numeric(5,4) | NULL (score del verificador de fidelidad) |
+| verification | jsonb | NULL (**E7b** — `{contradictions, citationPrecision}`: audita **por qué** un completado no se escribió) |
 | credits_used | integer | NOT NULL default 0 |
 | coverage_before | numeric(5,2) | NULL |
 | coverage_after | numeric(5,2) | NULL |
@@ -723,6 +787,12 @@ Constraints: `UNIQUE(idempotency_key)`; index `(status, type)`.
   que el re-sync obtiene al re-fetchear.
 - **`writeback_operation.idempotency_key`** (**E5e**) = `sha256(source_id + '|' + join(',', sorted(atom_change_id
   del flush)))`. Congela el conjunto de completados de ese flush; reintento → misma key → no re-escribe.
+- **`match_result.evidence_hash`** (**E9**) = `sha256(join('|', [ chunk_id + ':' + chunk.content_hash  por cada
+  chunk del top-k, EN ORDEN de ranking ]))`. Es la identidad de la evidencia que produjo esa medición.
+  *El `k` del retrieval entra implícitamente:* si se cambia `k`, todos los hashes cambian y se re-mide todo —
+  comportamiento **correcto** (cambió el instrumento de retrieval), pero hay que saberlo: **bumpear `k` es un
+  evento de re-baseline**, del mismo peso que bumpear `judge_prompt_version`. Definir junto con A1/A3
+  (`ai-advisor`).
 
 **Regla de re-sync (revisada, nivel PÁGINA):** si `source.content_hash` remoto **==** `written_content_hash`
 de la última `writeback_operation` aplicada de esa página ⇒ fuimos nosotros ⇒ **skip**. Si difiere ⇒ lo tocó el
@@ -781,3 +851,33 @@ cuando el objeto ya no existe remotamente; no se borra físico (conserva histori
      y el umbral 95 recupere sentido de gradiente. *(Trabajo de `ai-advisor`.)*
 - **Sin acción hasta decisión del usuario.** Cuando decida, se ajusta la constante y/o la rúbrica en una
   enmienda posterior.
+
+> **Nota Rev 4:** esta decisión **subió de prioridad**. Con el juez gratuito (E8), el `coverage` deja de ser un
+> número interno y pasa a ser **la superficie de producto del free tier**. Un umbral que marca casi todo como
+> incompleto le muestra al alumno una pared de rojo, y el número deja de orientar sobre qué arreglar primero.
+> Ver [`03-pricing-and-plans.md`](./03-pricing-and-plans.md) §4.
+
+---
+
+## 12. Entitlement y gate de evidencia — invariantes (Rev 4)
+
+> El **modelo** de planes y su justificación viven en [`03-pricing-and-plans.md`](./03-pricing-and-plans.md).
+> Acá solo las invariantes que este schema debe garantizar.
+
+**I1 — La entitlement se chequea UNA sola vez, y el `hold` es el recibo.** El chequeo de `plan.can_complete`
+ocurre **antes** del `hold`, en la misma transacción que el `INSERT job` del `complete_atom`. **No** se re-chequea
+en el `writeback`, aunque el `commit` cruce dos jobs: si el `hold` existe, la entitlement ya fue verificada, y
+re-chequear al flush le tomaría los créditos a un alumno que downgradeó mid-flight sin entregarle nada. Un
+downgrade **honra el trabajo en vuelo**.
+
+**I2 — Errores distinguibles.** `plan.can_complete = false` ⇒ `plan_upgrade_required`. Créditos insuficientes con
+`can_complete = true` ⇒ `insufficient_credits`. Nunca colapsarlos: son acciones distintas del usuario.
+
+**I3 — El juez corre en todos los planes, con el MISMO instrumento.** `judge_model` y `judge_prompt_version` deben
+ser idénticos en free y en pago. **No** degradar el modelo del juez por plan: mediciones de instrumentos distintos
+no son comparables (es la razón por la que esas dos columnas existen), así que al upgradear el coverage cambiaría
+**sin que cambie el contenido** — se ve amañado, y además la guardia anti-churn compara `coverage` a través de la
+frontera de plan y podría disparar re-completados espurios. La diferenciación de plan va en **qué se puede hacer
+con la medición**, nunca en la medición.
+
+**I4 — El gate de evidencia (E9) aplica a todos los planes, y nunca dentro del loop.** Ver §5 `match_result`.

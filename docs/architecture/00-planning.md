@@ -23,6 +23,21 @@
 
 ---
 
+> ⚠ **Segunda tanda de enmiendas — Rev 4 (2026-07-29).** La etapa LLM y el modelo de negocio ahora tienen
+> documentos durables propios, y **reemplazan** lo que este planning dice sobre ellos:
+> - **§6 "Completar" y §7 lane AI (A1–A4) → [`02-intelligence.md`](./02-intelligence.md).** El completado dejó de
+>   ser un párrafo: es un pipeline con un loop, un juez que es instrumento único compartido con el re-sync, y un
+>   verificador de fidelidad aparte. **No hay agentes**: son tres llamadas tipadas y una máquina de estados propia
+>   (sin LangGraph ni Mastra).
+> - **D3 (créditos) → [`03-pricing-and-plans.md`](./03-pricing-and-plans.md).** El ledger hold/commit/release sigue
+>   vigente, pero ahora hay una **capacidad de plan** (`plan.can_complete`, E8): la **medición de coverage es
+>   gratuita** y solo el **completado** se cobra. Eso mete costo LLM fuera de todo `hold`.
+> - **D7 (umbral 95)** sigue abierta y **subió de prioridad**: con el juez gratuito, el coverage es la superficie
+>   de producto del free tier.
+> - Enmiendas de schema **E7a/E7b/E8/E9** aplicadas en [`01-data-model.md`](./01-data-model.md) (changelog Rev 4).
+
+---
+
 ## 1. Contexto y objetivo
 
 Un alumno conecta un connector (Notion o Google Drive). ally mapea la jerarquía de sus apuntes,
@@ -179,6 +194,11 @@ y, para `present`, calcula `coverage` y persiste evidencia en `atom_source`.
 job `complete_atom` genera contenido → `atom_change` (audit) → job `writeback` edita in-place en el
 connector, guarda `written_content_hash` → on success `commit` créditos; on failure `release`.
 
+> ⚠ **Superseded — ver [`02-intelligence.md`](./02-intelligence.md).** Dos cosas están mal en ese párrafo:
+> el writeback es **APPEND batch por página** (E5), no edición in-place; y "genera contenido" es en realidad un
+> **loop** de hasta 3 rondas (generador ⇄ juez ∥ verificador) con gates de salida, abort por no-progreso y
+> best-effort con piso. Además el `hold` ahora está **precedido por un chequeo de capacidad de plan** (E8).
+
 **Re-sync:** compara `content_hash` remoto vs local y vs `written_content_hash`. Si == written → skip
 (fuimos nosotros). Si difiere del local → re-medir coverage; si bajó del umbral → re-encola completado (D5).
 Si cambió el syllabus → re-inferencia total de la materia (D2).
@@ -205,6 +225,11 @@ Si cambió el syllabus → re-inferencia total de la materia (D2).
 - **T11** — Integración **Mercado Pago** (D6): creación de pago/preferencia, endpoint de **webhook** que mapea eventos MP → `invoice_status` (approved→paid, rejected→failed, refunded→refunded, pending→open), y `credit_transaction kind='topup'` idempotente al confirmarse el pago. *AC:* webhook idempotente (un evento repetido no acredita dos veces). *Dep:* T8. **Verificar firma/secreto del webhook.** *Consultar docs vía Context7 antes de implementar.*
 
 ### Lane: AI (diseño por ai-advisor, implementación por backend)
+
+> ⚠ **A4 está resuelta y detallada en [`02-intelligence.md`](./02-intelligence.md)** (pipeline, contratos Zod,
+> reglas del loop, roles de modelo, evals, restricciones de plataforma). **A1 y A3 siguen abiertas** — y ojo: la
+> `k` del retrieval entra en el `evidence_hash` del gate de evidencia (E9), así que fijarla es parte de A3.
+> **A2 está cerrada:** Titan V2 @1024, HNSW cosine.
 - **A1** — **Estrategia de chunking** (size+overlap vs structure-aware por headings). **ai-advisor decide antes de T3.**
 - **A2** — **Dimensión y modelo de embedding** (Titan V2 @1024 default) + política de `embedding_version` y re-embed en migración de modelo. **ai-advisor.**
 - **A3** — **Estrategia de matching** atom↔chunks (umbral de similitud, cómo se traduce a `status` y `coverage`, cómo se elige evidencia para `atom_source`). **ai-advisor.**
