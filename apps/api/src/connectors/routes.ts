@@ -1,14 +1,13 @@
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 
-import { createDevSecretStore } from "@ally/connector-core";
 import { ConnectorSummary, SubjectCandidate, SubjectCandidatesResponse, SyncResult } from "@ally/contracts";
 import { db, schema } from "@ally/db";
 
 import { requireAuth, type AuthVariables } from "../middleware/require-auth";
 import { connectorDeps } from "./deps";
+import { disconnectConnector } from "./disconnect.service";
 import { findOwnedUserConnector } from "./ownership";
-import { resolveConnector } from "./registry";
 import { syncConnectorSubjects } from "./sync.service";
 
 /**
@@ -111,44 +110,13 @@ export const connectorsRoutes = new Hono<{ Variables: AuthVariables }>()
     return c.json(SyncResult.parse(result), 200);
   })
   .delete("/:userConnectorId", async (c) => {
-    const userId = c.get("userId");
-    const userConnectorId = c.req.param("userConnectorId");
-
-    // Same active-only ownership rule as sync: disconnecting an already-disconnected connection
-    // isn't a defined operation (idempotent-via-404, not idempotent-via-200).
-    const userConnector = await findOwnedUserConnector({ userConnectorId, userId, requireActive: true });
-    if (!userConnector) {
-      return c.json({ error: "Not found" }, 404);
-    }
-
-    // Best-effort remote revoke (T9) — reading credentials AND the revoke call itself are both
-    // wrapped: neither is allowed to block the local soft-disconnect, which must always succeed
-    // once ownership is confirmed. Never logs the token itself, only that an attempt failed.
-    try {
-      const connector = resolveConnector(userConnector.kind);
-      const secretStore = createDevSecretStore({ db });
-      const credentials = await secretStore.get(userConnector.credentialsRef);
-      await connector.revoke?.(credentials);
-    } catch (err) {
-      console.warn(
-        "[connectors] best-effort token revoke failed during disconnect (continuing):",
-        err instanceof Error ? err.message : "unknown error",
-      );
-    }
-
-    // The secret is deleted unconditionally (regardless of whether the remote revoke above
-    // succeeded) — it's dead weight the moment the connection is disconnected: reconnecting the
-    // same workspace later goes through T7's callback, which creates a fresh connector_secret for
-    // a fresh connection, not through any path that expects this row to still exist.
-    await db.transaction(async (tx) => {
-      await tx
-        .update(schema.userConnector)
-        .set({ disconnectedAt: new Date() })
-        .where(eq(schema.userConnector.id, userConnectorId));
-
-      const txSecretStore = createDevSecretStore({ db: tx });
-      await txSecretStore.delete(userConnector.credentialsRef);
-    });
+    // Thin handler (ADR 04 §6/R3): soft-disconnect + best-effort revoke + secret cleanup all live in
+    // the Hono-free `disconnectConnector` service. Ownership failure throws NotFound → 404 via
+    // onError.
+    await disconnectConnector(
+      { userConnectorId: c.req.param("userConnectorId"), userId: c.get("userId") },
+      connectorDeps,
+    );
 
     return c.json({ status: "disconnected" }, 200);
   });
