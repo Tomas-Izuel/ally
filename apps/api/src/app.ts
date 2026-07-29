@@ -2,6 +2,7 @@ import { Hono } from "hono";
 
 import { auth } from "@ally/auth";
 
+import { connectorsRoutes } from "./connectors/routes";
 import { notionConnectorRoutes } from "./connectors/notion/routes";
 import { sessionMiddleware, type SessionVariables } from "./middleware/session";
 import { health } from "./routes/health";
@@ -26,10 +27,17 @@ import { me } from "./routes/me";
 // `/api/auth/*` (D3, docs/pipelines/2026-07-14-notion-connector/00-architecture.md §5.1): different
 // consent, different credential store (`connector_secret`, never better-auth's `account` table),
 // independent lifecycle from the login session.
+//
+// `/api/connectors` (T9) is the connector-*agnostic* surface (sync/candidates/list/disconnect) —
+// mounted separately from `/api/connectors/notion` since it must apply to any future connector
+// kind, not just Notion. `sync` originally (T8) lived under `/api/connectors/notion/...`; moved
+// here in a T9 follow-up refactor to match arch §5.1's generic path — see connectors/routes.ts's
+// doc comment for the full account.
 export const app = new Hono<{ Variables: SessionVariables }>()
   .use("*", sessionMiddleware)
   .route("/health", health)
   .route("/me", me)
+  .route("/api/connectors", connectorsRoutes)
   .route("/api/connectors/notion", notionConnectorRoutes)
   .on(["POST", "GET"], "/api/auth/*", (c) => auth.handler(c.req.raw));
 

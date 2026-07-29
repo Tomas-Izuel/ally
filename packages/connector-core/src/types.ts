@@ -79,6 +79,17 @@ export interface Connector {
    */
   refresh?(credentials: ConnectorCredentials): Promise<ConnectorCredentials>;
 
+  /**
+   * Best-effort remote token revocation (T9, `DELETE /api/connectors/:userConnectorId`). Optional
+   * — not every provider exposes one; Notion does (`POST /v1/oauth/revoke`, Context7-verified), so
+   * this is a real capability for the one implementation in this slice, not a speculative method.
+   * Throws on failure like any other method here — the CALLER is responsible for treating it as
+   * best-effort (catching and logging, never letting a revoke failure block a local
+   * soft-disconnect that must always succeed once ownership is confirmed). See the T9 dev log for
+   * the full reasoning.
+   */
+  revoke?(credentials: ConnectorCredentials): Promise<void>;
+
   /** Discovers top-level objects only — does NOT walk into page/block content (arch §3.2/§5.4). */
   listTopLevel(credentials: ConnectorCredentials): AsyncIterable<DiscoveredSubject>;
 }

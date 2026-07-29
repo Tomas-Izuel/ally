@@ -8,6 +8,7 @@ import type { Connector, ConnectorCredentials, DiscoveredSubject } from "@ally/c
 const NOTION_VERSION = "2026-03-11";
 const AUTHORIZE_URL = "https://api.notion.com/v1/oauth/authorize";
 const TOKEN_URL = "https://api.notion.com/v1/oauth/token";
+const REVOKE_URL = "https://api.notion.com/v1/oauth/revoke";
 const SEARCH_URL = "https://api.notion.com/v1/search";
 const dataSourceQueryUrl = (dataSourceId: string) =>
   `https://api.notion.com/v1/data_sources/${dataSourceId}/query`;
@@ -272,6 +273,35 @@ export function createNotionConnector(params: {
         "[connectors/notion] refresh not implemented yet — token rotation policy is an open " +
           "product decision (arch §9, open question 5)",
       );
+    },
+
+    /**
+     * Best-effort remote revocation (T9, `DELETE /api/connectors/:userConnectorId`). Real
+     * implementation — Context7-verified `POST /v1/oauth/revoke` exists for public integrations:
+     * same Basic-auth scheme as the token exchange (`client_id:client_secret`), `Notion-Version`
+     * header, body `{ token }`. Success returns `{ request_id }` (not read here — nothing to do
+     * with it); this throws on a non-2xx response same as every other method here. The CALLER
+     * (`routes.ts`'s disconnect handler) is what makes this "best-effort" — it catches and logs,
+     * never letting a revoke failure block the local soft-disconnect.
+     */
+    async revoke(credentials): Promise<void> {
+      const basicAuth = Buffer.from(`${params.clientId}:${params.clientSecret}`).toString("base64");
+      const activeFetch = params.fetchFn ?? globalThis.fetch;
+
+      const response = await activeFetch(REVOKE_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          "Content-Type": "application/json",
+          "Notion-Version": NOTION_VERSION,
+        },
+        body: JSON.stringify({ token: credentials.accessToken }),
+      });
+
+      if (!response.ok) {
+        // Deliberately NOT interpolating the response body OR the token into the error.
+        throw new Error(`[connectors/notion] token revoke failed with status ${response.status}`);
+      }
     },
 
     /**

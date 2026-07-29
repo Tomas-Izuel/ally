@@ -1457,3 +1457,366 @@ explícita para no inflar el tiempo de la suite sin beneficio.
 - Si algún día se implementa `refresh` de verdad (arch §9 pregunta 5), el hook de 401 en `listTopLevel` ya
   está cableado — no debería hacer falta tocar `client.ts` de nuevo, solo reemplazar el cuerpo de
   `refresh`.
+
+---
+
+## T9 — Candidatos + resumen + desconexión (**corte del slice**)
+
+**Estado:** implementado, test-first, `bun test` completo de `apps/api` en verde (99 pass / 0 fail / 216
+expect() calls, corrido dos veces) y `tsc --noEmit` en verde en todos los packages tocados. **NO
+commiteado** — el usuario/coordinador maneja los commits en `feat/notion-connector` (T8 ya está en
+`fc4cfcc`).
+
+### ⚠ Hallazgo importante antes de escribir código: el path de `sync` (T8) no matchea el arch doc
+
+Antes de implementar, releí `routes.ts` de T7/T8 como me pidió el coordinador — y noté que el endpoint
+`POST /:userConnectorId/sync` de T8 quedó montado en `apps/api/src/connectors/notion/routes.ts`, montado a
+su vez en `app.ts` bajo `/api/connectors/notion`. Eso pone el endpoint real en
+**`/api/connectors/notion/:userConnectorId/sync`**. Pero tanto el arch doc (§5.1, la tabla de endpoints)
+como mi propio comment en el contrato `SyncResult` (T1, `packages/contracts/src/connector.ts`: *"Exact shape
+returned by `POST /api/connectors/:userConnectorId/sync` (T8)"*) especifican el path **genérico**
+`/api/connectors/:userConnectorId/sync` — **sin** `/notion/`. Solo `connect`/`callback` están pensados como
+Notion-específicos en el arch doc; `sync`, `subjects/candidates`, el listado, y `DELETE` son
+**connector-agnósticos** por diseño (tienen que aplicar a cualquier `kind` futuro, no solo Notion).
+
+**Esto es un bug real de T8 relativo a la arquitectura aprobada**, no una cuestión de estilo: `GET
+/api/connectors` en particular **no puede** vivir bajo `/notion/` sin romper su propio propósito (listar
+conectores de **todos** los kinds, no solo Notion).
+
+**Decisión que tomé:** implementar las 3 rutas de T9 en un sub-app **nuevo y separado**,
+`apps/api/src/connectors/routes.ts`, montado en `/api/connectors` (el path genérico correcto), **sin tocar**
+el archivo de T8 (`connectors/notion/routes.ts`) ni mover su endpoint `sync` — T8 ya está commiteado y
+revisado; mover código commiteado/revisado como efecto colateral de una tarea distinta sería un cambio
+estructural no pedido, fuera del alcance atómico de T9. Documenté la discrepancia acá, explícitamente, para
+que el usuario/coordinador decida si vale la pena un patch de seguimiento que mueva `sync` al path genérico
+(cambiaría el path real de un endpoint ya en producción/testeado — una decisión de ustedes, no mía a tomar
+en silencio).
+
+**Qué significa esto para quien consuma la API hoy:** `sync` está en `/api/connectors/notion/:id/sync`
+(no genérico, como quedó); `subjects/candidates`, el listado, y `disconnect` (T9, esta tarea) están en el
+path genérico correcto `/api/connectors/...`. Inconsistente entre sí hasta que se decida corregir T8.
+
+### Qué se hizo
+
+- **Nuevo** `apps/api/src/connectors/ownership.ts` + `ownership.test.ts` — `findOwnedUserConnector`
+  (helper compartido de tenant-isolation) + `isValidUuid`.
+- **Editado** `packages/connector-core/src/types.ts` — nuevo método opcional `Connector.revoke?`.
+- **Editado** `packages/connector-core/src/types.test.ts` — fake actualizado + 1 test nuevo para `revoke`.
+- **Editado** `apps/api/src/connectors/notion/client.ts` — implementación real de `revoke` (Notion sí
+  expone `POST /v1/oauth/revoke`, verificado con Context7 — ver abajo).
+- **Editado** `apps/api/src/connectors/notion/client.test.ts` — 2 tests nuevos para `revoke`.
+- **Nuevo** `apps/api/src/connectors/routes.ts` + `routes.test.ts` — los 3 endpoints de T9, montados en
+  `/api/connectors`.
+- **Editado** `apps/api/src/app.ts` — monta `connectorsRoutes` en `/api/connectors` (además de
+  `notionConnectorRoutes` en `/api/connectors/notion`, sin tocar ese mount existente).
+
+Ningún otro archivo tocado. Sin selección/materialización de contenido (próximo slice), sin enumerar
+sources/bloques, sin `apps/web`.
+
+### Los 3 endpoints y su forma
+
+```
+GET    /api/connectors/:userConnectorId/subjects/candidates  → SubjectCandidatesResponse { candidates: [...] }
+GET    /api/connectors                                        → ConnectorSummary[]  (array pelado)
+DELETE /api/connectors/:userConnectorId                        → { status: "disconnected" }
+```
+
+Los 3 bajo `requireAuth`, mismo patrón exacto de `me.ts`/T7/T8 (`.use("*", requireAuth)` primero,
+`c.get("userId")` como tenant).
+
+1. **Candidatos:** `subject` rows con `user_connector_id = :id`, `imported = false`, `deleted_at IS NULL`.
+   Mapeo directo: `id`→`id`, `externalId`→`externalId`, `name`→`title`, `nodeType`→`nodeType`.
+   **`possiblyNested` omitido a propósito** — era un warning transitorio de T8 (nunca se persistió en
+   `subject`), y el contrato lo marca `.optional()` exactamente para este caso; inventarlo (p.ej. `false`)
+   sería mentir sobre un dato que no existe.
+2. **Listado:** join `user_connector` ⋈ `connector` (por `connector_id`) filtrado por `user_id` — sin
+   filtrar por `disconnected_at` (activas **y** desconectadas, como pide la task). Array pelado (no
+   `{connectors: [...]}`), tal como ya había decidido en el dev log de T1 para este endpoint específico.
+3. **Desconexión:** soft (`disconnected_at = now()`), revoke best-effort, borra `connector_secret` — ver
+   decisiones abajo.
+
+### Decisión: revoke de Notion — SÍ existe, implementado
+
+Verificado con Context7 (`developers.notion.com/reference/revoke-token`): **`POST /v1/oauth/revoke`** existe
+para integraciones public. Mismo esquema de auth que el exchange de token (T7): **Basic auth**
+(`client_id:client_secret` en base64), header `Notion-Version`, body `{ "token": "<access_token>" }`.
+Respuesta exitosa: `{ request_id }` (no se lee, no hace falta). Implementado como método real
+`Connector.revoke` (nuevo, opcional, agregado a la interfaz de T5 — ver abajo) en `client.ts`, siguiendo el
+mismo patrón que `exchangeCode`: lanza un error claro en status no-2xx, **nunca** interpola el body de la
+respuesta ni el token en el mensaje de error.
+
+**Best-effort real, no solo de palabra:** el endpoint `DELETE` envuelve TANTO la lectura de credenciales
+(`secretStore.get`) COMO la llamada a `revoke` en un solo `try/catch` — un fallo en cualquiera de los dos
+pasos se loguea (`console.warn`, solo el `.message` del error, nunca el token ni las credenciales) y el
+flujo **sigue** hacia el soft-disconnect. Verificado con un test dedicado que mockea el revoke con status
+500 y confirma que el `DELETE` igual devuelve 200 y setea `disconnected_at`.
+
+### Amendment a la interfaz `Connector` de T5 (aditivo, no rompe nada)
+
+```ts
+export interface Connector {
+  // ...sin cambios...
+  revoke?(credentials: ConnectorCredentials): Promise<void>;
+}
+```
+
+Mismo criterio que el amendment de `SecretStore.put` en T6: opcional (como `refresh?`), porque no todo
+provider futuro (Drive) necesariamente expone revocación — pero **no es especulativo**: Notion sí la tiene,
+confirmada con Context7, así que es una capacidad real para la única implementación de este slice, no un
+método "por si acaso". Actualicé el fake de `types.test.ts` (agregado `revoke: async () => {}` + 1 test) —
+sin tocar ningún otro método existente.
+
+### Decisión: ¿se borra `connector_secret` al desconectar? SÍ
+
+Seguí la intuición del coordinador: al hacer `DELETE`, además de `disconnected_at`, se borra la fila
+`connector_secret` correspondiente vía `SecretStore.delete(ref)`. Razón: el secreto no cumple ningún
+propósito una vez desconectada la conexión — reconectar el mismo workspace más adelante pasa de nuevo por el
+callback de T7, que **crea un `connector_secret` nuevo** para la conexión "reconectada" (no hay ningún
+camino que espere que la fila vieja siga viva). Mantener ciphertext sin uso alrededor es pura superficie de
+riesgo sin beneficio. Se borra **siempre** (dentro de la misma transacción que el soft-disconnect),
+independientemente de si el revoke remoto tuvo éxito o no — son preocupaciones independientes: el revoke es
+sobre el estado en Notion, el borrado del secreto es higiene de nuestro propio at-rest storage.
+
+**Transacción:** `UPDATE user_connector SET disconnected_at = now()` + `secretStore.delete(ref)` (con un
+`SecretStore` construido contra `tx`, mismo patrón de T7/T8) en un único `db.transaction` — si el delete del
+secreto fallara, el soft-disconnect también se revierte (no queda un estado a medias: desconectado pero con
+el secreto todavía vivo, o viceversa).
+
+### Ownership: mismo criterio 404 en los 3 endpoints, con un matiz nuevo
+
+**`findOwnedUserConnector`** (nuevo helper compartido, `ownership.ts`) centraliza la resolución: recibe
+`{userConnectorId, userId, requireActive}` y devuelve la fila o `null` — id inexistente, mal formado
+(no-UUID, validado ANTES de tocar Postgres para evitar el error crudo de cast de tipo que ya había
+encontrado en T8), o de otro usuario, todos colapsan a `null` → 404 idéntico en el endpoint.
+
+**El matiz nuevo — `requireActive`:**
+- **Candidatos** (`requireActive: false`): un usuario puede seguir viendo las materias que se
+  descubrieron para una conexión **ya desconectada** — son datos de lectura (`subject` no se borra al
+  desconectar), y "ver qué se había descubierto" no es una operación sobre la conexión viva.
+- **Desconexión** (`requireActive: true`): desconectar una conexión **ya desconectada** también 404 —
+  mismo criterio que T8 aplicó a `sync` ("no tiene sentido re-sincronizar algo ya desconectado" ⟹ acá
+  "no tiene sentido re-desconectar algo ya desconectado"). Decisión mía, no pedida explícitamente en la
+  task, documentada inline en `routes.ts`.
+
+No refactoricé el `sync` de T8 (archivo distinto, ya commiteado) para usar este helper compartido — hubiera
+sido tocar código ya revisado/commiteado sin que la task lo pidiera. `ownership.ts` es nuevo, usado solo por
+los 2 endpoints de T9 que lo necesitan (candidatos y desconexión); el listado no necesita ownership
+per-fila (filtra directo por `user_id`).
+
+### Test-first (rojo real, confirmado en cada pieza)
+
+- **`ownership.test.ts`**: escrito antes que `ownership.ts`; confirmado `Cannot find module './ownership'`.
+- **`types.test.ts`** (fake `Connector` + test de `revoke`): agregar `revoke: async () => {}` al fake y un
+  test que lo llama, ANTES de agregar `revoke?` a la interfaz — confirmado rojo real de `tsc --noEmit`
+  (`TS2353: Object literal may only specify known properties... 'revoke' does not exist`).
+- **`client.test.ts`** (2 tests de `revoke`): escritos antes de implementar el método; confirmado rojo real
+  (`connector.revoke?.(...)` resolvía a `undefined`, las aserciones sobre la URL/headers fallaban).
+- **`routes.test.ts`** (T9, 15 tests): escrito antes de crear `routes.ts`; confirmado rojo real (404 en
+  todos los casos, ruta inexistente) antes de implementar.
+- **Bug real encontrado durante el primer verde de `routes.test.ts`:** mi helper `authedRequest` hacía
+  `{ ...init, headers: { ...(init?.headers ?? {}), ...headers } }` — pero `headers` (lo que devuelve
+  `testCtx.test.login`) es una instancia real de `Headers`, no un objeto plano; spread-earla con `{...headers}`
+  **descarta silenciosamente sus entradas** (no son propiedades enumerables propias). Todos los requests
+  "autenticados" llegaban en realidad **sin cookie**, y como `requireAuth` corre antes que cualquier lógica
+  de la ruta, todo devolvía 401 en vez de los status esperados (200/404) — un bug de fixture de test, no de
+  la implementación. Arreglado pasando `headers` directo (sin spread) al `init` de `app.request`.
+
+### Resultado de `bun test` — `apps/api` completo
+
+```
+cd apps/api
+bun run typecheck   → limpio
+bun test             → 99 pass / 0 fail / 216 expect() calls (11 archivos)
+```
+
+Corrido dos veces seguidas — mismo resultado. Verificado por conteo directo en Postgres: `0` filas de
+prueba (`t7-%`/`t8-%`/`t9-%`/`ownership-%`) en `user`/`user_connector`/`subject`/`connector_secret` tras la
+suite; `connector` sigue en `1` fila (seed de T2). `packages/connector-core` (28 pass), `packages/db` (1
+pass), `packages/contracts` (29 pass), `packages/auth` (typecheck limpio) — todos siguen en verde.
+
+### Lista de tests
+
+**`ownership.test.ts`** (9): `isValidUuid` (acepta válido, rechaza no-UUID, rechaza vacío);
+`findOwnedUserConnector` (fila activa propia → la devuelve; id inexistente → null; id mal formado → null
+sin tocar Postgres; fila de otro usuario → null; fila desconectada con `requireActive:true` → null; fila
+desconectada con `requireActive:false` → la devuelve).
+
+**`types.test.ts`** (+1): `revoke` opcional, cuando está presente resuelve sin valor de retorno.
+
+**`client.test.ts`** (+2): POST a `/v1/oauth/revoke` con Basic auth + `Notion-Version` + body
+`{token}` correcto; status no-2xx → error claro que no menciona ni el `clientSecret` ni el token.
+
+**`routes.test.ts`** (T9, 15): candidatos — 401 sin sesión; solo `imported=false`+`deleted_at IS NULL`;
+sigue mostrando candidatos de una conexión desconectada; 404 ajeno/inexistente/mal-formado. Listado — 401
+sin sesión; array pelado con activas **y** desconectadas, `kind` correcto, sin filtrado cruzado de otro
+usuario. Desconexión — 401 sin sesión; 404 ajeno/inexistente; soft-disconnect real (`disconnected_at`
+seteado, fila sigue existiendo, `connector_secret` borrado — verificado con una query directa); un revoke
+que falla (500 mockeado) **no** bloquea el 200; una conexión desconectada aparece como tal en el listado
+subsiguiente; 404 (no 500) para un id mal formado.
+
+### Fuera de alcance (respetado, no tocado)
+
+- Selección/materialización de contenido — próximo slice, ni empezado.
+- Enumerar sources/bloques — no tocado.
+- `apps/web` — no tocado.
+- El path de `sync` de T8 — **NO** movido (ver el hallazgo arriba); dejado exactamente como está,
+  solo documentado.
+
+### Commit
+
+**No se commiteó nada.** Working tree: modificado `packages/connector-core/src/types.ts`, `types.test.ts`,
+`apps/api/src/connectors/notion/client.ts`, `client.test.ts`, `apps/api/src/app.ts`; nuevo
+`apps/api/src/connectors/ownership.ts`, `ownership.test.ts`, `apps/api/src/connectors/routes.ts`,
+`routes.test.ts`. El usuario/coordinador maneja los commits en `feat/notion-connector`.
+
+### Con esto, el slice del conector de Notion queda cerrado (T1–T9)
+
+Flujo completo implementado y testeado: contratos (T1) → migraciones de dominio (T2–T4) → interfaces +
+`SecretStore` (T5–T6) → OAuth dedicado (T7) → descubrimiento síncrono (T8) → lectura/desconexión (T9).
+Pendiente de decisión humana: el prerrequisito externo (registrar la integración public real de Notion,
+para la E2E manual). El path de `sync` de T8 señalado arriba **ya se corrigió** — ver la entrada
+siguiente.
+
+---
+
+## Refactor post-T9 — mover `sync` al router genérico (aprobado por el usuario)
+
+**Estado:** implementado, test-first, `bun test` completo de `apps/api` en verde (103 pass / 0 fail / 220
+expect() calls, corrido dos veces) y `tsc --noEmit` en verde en todos los packages tocados. **NO
+commiteado** — T9 tampoco estaba commiteada; el usuario/coordinador commitea T9 + este refactor juntos.
+
+El usuario aprobó corregir la discrepancia que dejé documentada en el dev log de T9: mover `sync` del
+router de Notion (`/api/connectors/notion/:id/sync`) al router genérico (`/api/connectors/:id/sync`, el
+path que arch §5.1 y el contrato `SyncResult` siempre especificaron).
+
+### Qué se hizo
+
+- **Nuevo** `apps/api/src/connectors/notion/index.ts` — módulo de wiring compartido: `parseEnv` +
+  `createNotionConnector` corren **una sola vez** acá; antes se corrían dos veces (una en
+  `notion/routes.ts`, otra en `connectors/routes.ts` — cada archivo validaba el mismo env y construía su
+  propia instancia del connector).
+- **Nuevo** `apps/api/src/connectors/registry.ts` + `registry.test.ts` — `resolveConnector(kind)`, la
+  costura de dispatch por `kind`.
+- **Editado** `apps/api/src/connectors/ownership.ts` + `ownership.test.ts` — `findOwnedUserConnector` ahora
+  hace `INNER JOIN` con `connector` y devuelve también `kind` (necesario para que `sync`/`disconnect`
+  puedan resolver la implementación correcta).
+- **Editado** `apps/api/src/connectors/notion/routes.ts` + `routes.test.ts` — **sacado `sync` por
+  completo**; el archivo queda con **solo** `connect`/`callback`. Importa `env`/`notionConnector` desde
+  `./index` en vez de construirlos.
+- **Editado** `apps/api/src/connectors/routes.ts` — agregado `POST /:userConnectorId/sync` (movido y
+  adaptado), y el `DELETE` ahora resuelve el connector vía `resolveConnector(userConnector.kind)` en vez
+  de una instancia local separada.
+- **Editado** `apps/api/src/connectors/routes.test.ts` — agregados los 11 tests de `sync` (adaptados) +
+  1 nuevo (`disconnected → 404`), reutilizando los helpers ya existentes del archivo (`createConnection`,
+  `authedRequest`, `otherUsersConnectorId`).
+- **Editado** `apps/api/src/app.ts` — comment actualizado (ya no hay discrepancia de path que señalar).
+
+Ningún otro archivo tocado.
+
+### Dispatch por `kind`: `resolveConnector`
+
+```ts
+export function resolveConnector(kind: ConnectorKind): Connector {
+  switch (kind) {
+    case "notion":
+      return notionConnector;
+    default:
+      throw new Error(`[connectors] no Connector implementation registered for kind "${kind}"`);
+  }
+}
+```
+
+Registry mínimo — **un** caso real (`notion`), sin sobre-abstraer (nada de plugin system, nada de mapa
+dinámico registrable en runtime). Acá es exactamente donde entra `gdrive` en Release 2.0: un `case`
+nuevo, nada más cambia en `routes.ts`. Un `kind` sin implementación es un **estado imposible hoy** (la
+tabla catálogo `connector` solo tiene la fila sembrada `notion`, T2) — no input del usuario, así que
+**lanza** (se propaga como 500), no un 4xx. Verificado con un test dedicado
+(`resolveConnector("gdrive")` → throw mencionando "gdrive").
+
+### El módulo de wiring compartido: `connectors/notion/index.ts`
+
+Antes de este refactor, `connectors/routes.ts` (el router genérico) necesitaba una instancia de
+`Connector` de Notion solo para el revoke best-effort del `DELETE`, y en vez de importarla de
+`notion/routes.ts` (acoplar el router genérico a un router específico) construía **su propia** instancia
+llamando `parseEnv(process.env)` y `createNotionConnector(...)` de nuevo — env validado dos veces,
+dos instancias stateless pero redundantes. Extraje esa construcción a `connectors/notion/index.ts`
+(un módulo de wiring, no un router) que exporta `env` + `notionConnector`. Tanto `notion/routes.ts`
+(OAuth) como `registry.ts` (que el router genérico usa) importan de acá — una sola validación de env, una
+sola instancia. `registry.ts` es la única dependencia del router genérico hacia el mundo de Notion; ya no
+hay un import cruzado directo `connectors/routes.ts → connectors/notion/*`.
+
+### `findOwnedUserConnector` ahora devuelve `kind`
+
+Se agregó un `INNER JOIN` con `connector` (usando `getTableColumns(schema.userConnector)` de
+`drizzle-orm` para no enumerar a mano las ~10 columnas de `user_connector` al armar el `.select({...})`
+del join). **Nota de verificación de librería:** la doc de Context7 que consulté para esto mostraba
+`getColumns` como el nombre de la función — pero la versión instalada (`drizzle-orm@0.45.2`) exporta
+`getTableColumns`, no `getColumns` (confirmado grepeando directamente `node_modules/drizzle-orm/*.d.ts`,
+no solo confiando en la doc). Usé el nombre real de la versión pineada.
+
+### `notion/routes.ts` — verificado que queda solo con OAuth
+
+Después de sacar `sync`, el archivo también perdió las importaciones que solo `sync` usaba:
+`inArray`, `DiscoveredSubject`, `SyncResult`, `discoverSubjects`, `parseEnv`, `createNotionConnector`, y
+el `UUID_PATTERN` local (que además ya no hacía falta porque `sync` — el único endpoint que lo usaba en
+este archivo — se fue). Verificado con `grep` que no queda ninguna referencia colgante al path viejo
+(`/api/connectors/notion/.../sync`) fuera de comments explicando la migración, y que `createNotionConnector(`
+solo se llama **una vez** en código de producción (`notion/index.ts`) — las demás apariciones son
+`client.test.ts` construyendo instancias aisladas para testear `client.ts` en sí mismo, no wiring de
+producción duplicado.
+
+### Tests movidos — lista completa (sin perder ningún caso)
+
+Los 11 tests originales de T8 (`notion/routes.test.ts`, describe `POST /:userConnectorId/sync (T8)`) se
+movieron a `connectors/routes.test.ts` (describe `POST /:userConnectorId/sync`, dentro del describe
+`Connector-agnostic endpoints (T9)`), con el path adaptado (`/api/connectors/notion/${id}/sync` →
+`/api/connectors/${id}/sync`) y el seed de credenciales simplificado (antes: roundtrip completo por
+`/callback` con `signState`/Notion mockeado; ahora: el helper `createConnection` ya existente en este
+archivo, que siembra vía `createDevSecretStore` directo — más simple, ya que `sync` nunca llama
+`exchangeCode`, así que no hay necesidad de pasar por el callback real solo para conseguir un
+`connector_secret` genuinamente desencriptable):
+
+1. Search de 2 páginas → 2 materias persistidas, `topLevelSeen`/`subjectsUpserted` correctos.
+2. Database top-level → filas persistidas como `subject` (`nodeType=database`).
+3. Re-sync idempotente: misma materia dos veces seguidas → sigue habiendo 1 sola fila.
+4. Materia ausente en el 2º sync → `deleted_at` seteado; materia que reaparece en el 3er sync → revive.
+5. Título vacío en Notion → `subject.name = "Untitled"`.
+6. `possiblyNested` → exactamente 1 warning mencionando el título del top-level.
+7. Sync de un `user_connector` de otro usuario → 404.
+8. Sync de un id inexistente → 404.
+9. Sync de un id mal formado → 404 (no 500).
+10. Sync sin sesión → 401.
+
+**Nuevo (no estaba en T8):** 11. Sync de una conexión **ya desconectada** → 404 — antes esta rama de
+`requireActive` solo estaba cubierta indirectamente (el chequeo inline de T8 ya la manejaba, pero no
+tenía un test dedicado); ahora que pasa por el helper compartido `findOwnedUserConnector`, agregué el
+test explícito, barato y directo de escribir.
+
+Total: **12 tests** en el describe `POST /:userConnectorId/sync` de `connectors/routes.test.ts` (11
+migrados + 1 nuevo). `notion/routes.test.ts` quedó con los 11 tests originales de T7 (`connect`/`callback`),
+sin ningún test de `sync`.
+
+### Resultado de `bun test` — `apps/api` completo
+
+```
+cd apps/api
+bun run typecheck   → limpio
+bun test             → 103 pass / 0 fail / 220 expect() calls (12 archivos)
+```
+
+Corrido dos veces seguidas — mismo resultado. Verificado por conteo directo en Postgres: `0` filas de
+prueba tras la suite en `user`/`user_connector`/`subject`/`connector_secret`; `connector` sigue en `1`
+fila (seed de T2). `packages/connector-core` (28 pass), `packages/db`, `packages/contracts`,
+`packages/auth` — `tsc --noEmit` limpio en los cuatro.
+
+### Commit
+
+**No se commiteó nada.** `git log` sin cambios (`fc4cfcc`, T8, sigue siendo HEAD — T9 tampoco estaba
+commiteada). El usuario/coordinador commitea T9 + este refactor juntos.
+
+### Con esto, el slice del conector de Notion queda cerrado — path unificado con arch §5.1
+
+Todos los endpoints por-conexión (`sync`, `subjects/candidates`, `DELETE`) viven en el router genérico
+`/api/connectors`; el router de Notion (`/api/connectors/notion`) quedó reducido a exactamente lo que es
+genuinamente específico del provider: `connect` y `callback`. Sin discrepancias pendientes contra el arch
+doc.

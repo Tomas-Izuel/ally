@@ -159,6 +159,53 @@ describe("createNotionConnector — refresh (stubbed, T7 scope)", () => {
   });
 });
 
+describe("createNotionConnector — revoke (T9)", () => {
+  it("POSTs to the revoke endpoint with Basic auth + Notion-Version + the documented body", async () => {
+    let capturedUrl: string | undefined;
+    let capturedInit: RequestInit | undefined;
+
+    const fetchFn = async (url: string | URL | Request, init?: RequestInit) => {
+      capturedUrl = url.toString();
+      capturedInit = init;
+      return fakeFetchResponse({ request_id: "req-123" });
+    };
+
+    const connector = createNotionConnector({ clientId, clientSecret, fetchFn });
+
+    await connector.revoke?.({ accessToken: "token-to-revoke" });
+
+    expect(capturedUrl).toBe("https://api.notion.com/v1/oauth/revoke");
+    expect(capturedInit?.method).toBe("POST");
+
+    const headers = new Headers(capturedInit?.headers);
+    expect(headers.get("Authorization")).toBe(
+      `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`,
+    );
+    expect(headers.get("Notion-Version")).toBe("2026-03-11");
+
+    const body = JSON.parse(capturedInit?.body as string);
+    expect(body).toEqual({ token: "token-to-revoke" });
+  });
+
+  it("throws a clear, non-leaking error when the revoke endpoint responds with a non-2xx status", async () => {
+    const fetchFn = async () => fakeFetchResponse({ error: "invalid_token" }, { status: 400 });
+    const connector = createNotionConnector({ clientId, clientSecret, fetchFn });
+
+    let thrown: unknown;
+    try {
+      await connector.revoke?.({ accessToken: "token-to-revoke" });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(Error);
+    const message = (thrown as Error).message;
+    expect(message).toContain("400");
+    expect(message).not.toContain(clientSecret);
+    expect(message).not.toContain("token-to-revoke");
+  });
+});
+
 // ---------------------------------------------------------------------------
 // listTopLevel (T8) — real Notion Search + data_source expansion, mocked via
 // a scripted fetchFn keyed by exact URL. Verified against Context7

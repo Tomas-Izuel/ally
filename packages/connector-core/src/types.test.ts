@@ -47,6 +47,7 @@ const fakeConnector: Connector = {
     `https://api.notion.com/v1/oauth/authorize?state=${state}&redirect_uri=${redirectUri}`,
   exchangeCode: async ({ code }) => ({ ...fakeCredentials, raw: { code } }),
   refresh: async (credentials) => credentials,
+  revoke: async () => {},
   listTopLevel: fakeListTopLevel,
 };
 
@@ -112,6 +113,11 @@ describe("Connector", () => {
     expect(fakeConnector.refresh).toBeDefined();
     const refreshed = await fakeConnector.refresh?.(fakeCredentials);
     expect(refreshed?.accessToken).toBe(fakeCredentials.accessToken);
+  });
+
+  it("revoke is optional (T9) but, when present, resolves with no return value", async () => {
+    expect(fakeConnector.revoke).toBeDefined();
+    await expect(fakeConnector.revoke?.(fakeCredentials)).resolves.toBeUndefined();
   });
 
   it("listTopLevel yields DiscoveredSubject items via AsyncIterable, not a Promise<array>", async () => {
