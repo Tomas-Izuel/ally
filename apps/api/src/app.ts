@@ -2,6 +2,7 @@ import { Hono } from "hono";
 
 import { auth } from "@ally/auth";
 
+import { notionConnectorRoutes } from "./connectors/notion/routes";
 import { sessionMiddleware, type SessionVariables } from "./middleware/session";
 import { health } from "./routes/health";
 import { me } from "./routes/me";
@@ -20,10 +21,16 @@ import { me } from "./routes/me";
 // sign-out, ...) — see architecture doc §5 and better-auth's Hono
 // integration guide. `auth.handler` is a plain `(Request) => Promise<Response>`,
 // so it's handed `c.req.raw` directly.
+//
+// `/api/connectors/notion` (T7) is a dedicated OAuth flow for the Notion connector — separate from
+// `/api/auth/*` (D3, docs/pipelines/2026-07-14-notion-connector/00-architecture.md §5.1): different
+// consent, different credential store (`connector_secret`, never better-auth's `account` table),
+// independent lifecycle from the login session.
 export const app = new Hono<{ Variables: SessionVariables }>()
   .use("*", sessionMiddleware)
   .route("/health", health)
   .route("/me", me)
+  .route("/api/connectors/notion", notionConnectorRoutes)
   .on(["POST", "GET"], "/api/auth/*", (c) => auth.handler(c.req.raw));
 
 // Exported for future end-to-end typed contracts (hc<AppType>(...)).

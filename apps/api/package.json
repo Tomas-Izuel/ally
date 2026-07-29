@@ -10,9 +10,12 @@
   },
   "dependencies": {
     "@ally/auth": "workspace:*",
+    "@ally/connector-core": "workspace:*",
     "@ally/contracts": "workspace:*",
     "@ally/db": "workspace:*",
-    "hono": "^4.12.30"
+    "drizzle-orm": "^0.45.2",
+    "hono": "^4.12.30",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/bun": "^1.3.14",
