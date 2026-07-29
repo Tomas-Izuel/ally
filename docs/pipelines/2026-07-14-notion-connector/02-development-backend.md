@@ -1,0 +1,1170 @@
+# ally — Connector de Notion: dev log (backend/shared)
+
+> Documento del `backend-engineer`. Hermano de [`01-tasks.md`](./01-tasks.md) (spec de tareas) y
+> [`00-architecture.md`](./00-architecture.md) (arquitectura aprobada). Una sección por tarea, en orden.
+> Escrito para que un LLM sin contexto previo pueda retomar el slice desde acá.
+
+---
+
+## T1 — Contratos Zod base del connector (`@ally/contracts`)
+
+**Estado:** implementado, test-first, `bun test` y `tsc --noEmit` en verde.
+
+### Qué se hizo
+
+- **Nuevo** `packages/contracts/src/connector.ts`: enums y shapes Zod del connector.
+- **Nuevo** `packages/contracts/src/connector.test.ts`: tests escritos ANTES de la implementación
+  (confirmado rojo por `Cannot find module './connector'` antes de crear el archivo; verde después).
+- **Editado** `packages/contracts/src/index.ts`: agregado `export * from "./connector"` al barrel
+  (única línea nueva, siguiendo el patrón ya usado para `./auth`).
+
+Ningún otro archivo tocado. No se creó `NodeRole` (retirado por la enmienda E3 — no hay árbol de roles en
+el modelo adoptado, ver arch §2/§6).
+
+### Contrato expuesto (fuente única de verdad para T2 y para T8/T9)
+
+Todo en `@ally/contracts` (barrel `packages/contracts/src/index.ts`):
+
+```ts
+export const ConnectorKind = z.enum(["notion", "gdrive"]);
+export type ConnectorKind = z.infer<typeof ConnectorKind>;
+
+export const NodeType = z.enum(["page", "database", "folder", "file"]);
+export type NodeType = z.infer<typeof NodeType>;
+
+export const SubjectCandidate = z.object({
+  id: z.string(),
+  externalId: z.string(),
+  title: z.string().nullable(),
+  nodeType: NodeType,
+  possiblyNested: z.boolean().optional(),
+});
+export type SubjectCandidate = z.infer<typeof SubjectCandidate>;
+
+export const SubjectCandidatesResponse = z.object({
+  candidates: z.array(SubjectCandidate),
+});
+export type SubjectCandidatesResponse = z.infer<typeof SubjectCandidatesResponse>;
+
+export const SyncResult = z.object({
+  topLevelSeen: z.number(),
+  subjectsUpserted: z.number(),
+  subjectsDeleted: z.number(),
+  warnings: z.array(z.string()),
+});
+export type SyncResult = z.infer<typeof SyncResult>;
+
+export const ConnectorSummary = z.object({
+  id: z.string(),
+  kind: ConnectorKind,
+  workspaceName: z.string().nullable(),
+  lastSyncedAt: z.iso.datetime().nullable(),
+  disconnectedAt: z.iso.datetime().nullable(),
+});
+export type ConnectorSummary = z.infer<typeof ConnectorSummary>;
+```
+
+### Decisiones de naming/shape (siguiendo convenciones de `auth.ts`)
+
+- **Doc comments por export**, citando la sección del arch doc que lo justifica y por qué el campo es
+  nullable/optional — mismo estilo que `auth.ts` (ver sus comments sobre `SessionUser`/`SessionResponse`).
+- **`SubjectCandidatesResponse` envuelve en `{ candidates: [...] }`** en vez de exportar un array pelado.
+  Espejo exacto del patrón de `SessionResponse` (`{ user, session }`): nombrar la respuesta del endpoint
+  por el recurso que envuelve, para que agregar campos (paginación, `nextCursor`, etc. en un slice futuro)
+  sea aditivo y no rompa el contrato. `GET /api/connectors` (T9) en cambio SÍ es un array pelado
+  (`ConnectorSummary[]`, según arch §5.1) — no se envuelve porque el arch doc lo especifica así
+  explícitamente y no hay hoy un caso de paginación previsto para esa lista (pocos connectors por usuario).
+- **`lastSyncedAt`/`disconnectedAt` como `z.iso.datetime().nullable()`**, igual que `createdAt`/`expiresAt`
+  en `auth.ts` — strings ISO en el borde HTTP, nunca `Date` (Zod v4, `z.iso.datetime()` en vez del `z.string().datetime()` de v3).
+- **`warnings: z.array(z.string())`** sin código estructurado — en este slice hay un solo tipo de warning
+  (posible anidamiento, arch §2.5/§5.4); estructurar el código hoy sería sobre-ingeniería sin un segundo caso.
+- **`id` es `z.string()` genérico** (no `z.uuid()`) en `SubjectCandidate`/`ConnectorSummary` — mismo criterio
+  que `SessionUser.id` en `auth.ts` (el `id` de better-auth también es `string` libre, no UUID validado en
+  el contrato). Mantiene el contrato desacoplado del tipo de PK que T2/T4 elijan en SQL.
+- **`possiblyNested` es `.optional()`**, no `.nullable()` — es un flag que el backend agrega solo cuando la
+  heurística dispara; su ausencia (`undefined`) es el caso común y distinto de "false explícito".
+
+### Tests (`bun test` en `packages/contracts`)
+
+- Archivo: `packages/contracts/src/connector.test.ts`.
+- Cobertura: cada enum acepta sus valores válidos y rechaza uno inválido; cada shape acepta un objeto de
+  ejemplo válido (incluyendo variantes con nullable en null y con optional presente/ausente) y rechaza
+  objetos con campo faltante o enum interno inválido.
+- Resultado: `29 pass / 0 fail / 35 expect() calls` corriendo `bun test` en `packages/contracts` (2 archivos:
+  `auth.test.ts` preexistente + `connector.test.ts` nuevo). `tsc --noEmit` también en verde.
+- Cómo correr: `cd packages/contracts && bun test` (o `bun test src/connector.test.ts` para solo este archivo).
+
+### Fuera de alcance (respetado, no tocado)
+
+- `NodeRole` — retirado por E3, no existe en este ni ningún otro archivo del package.
+- Contratos de `unit`/`source`/`syllabus`/billing/atom.
+- Input schemas del OAuth de Notion (llegan en T7).
+- Cualquier migración o tabla de DB (T2 es la siguiente tarea y es quien crea los enums SQL —
+  `connector_kind`/`node_type` — que deben espejar 1:1 estos enums Zod).
+- `apps/*` — no se tocó nada fuera de `packages/contracts`.
+
+### Follow-ups para T2
+
+- T2 debe crear los enums SQL `connector_kind` y `node_type` con **exactamente** los mismos valores en el
+  mismo orden lógico (`"notion"|"gdrive"` y `page|database|folder|file`) para mantener la réplica 1:1 que
+  este contrato promete. No crear `node_role` en SQL tampoco (E3).
+
+---
+
+## T2 — Migración: enums + tabla `connector` + seed `notion`
+
+**Estado:** implementado y aplicado a la Postgres local. **NO commiteado** — queda en el working tree para
+revisión del usuario (instrucción explícita del coordinador). Primera migración de **dominio** del repo
+(la `0000` es de auth, generada por better-auth).
+
+### Qué se hizo
+
+- **Nuevo** `packages/db/src/schema/connector.ts`: enums `connectorKind` (`pgEnum("connector_kind", ["notion","gdrive"])`)
+  y `nodeType` (`pgEnum("node_type", ["page","database","folder","file"])`), y la tabla `connector`
+  (`id uuid PK default gen_random_uuid()`, `kind connector_kind NOT NULL UNIQUE`, `name text` nullable,
+  `created_at`/`updated_at timestamp` siguiendo el patrón exacto de `user` en `auth.ts`).
+- **Editado** `packages/db/src/schema/index.ts`: agregado `export * from "./connector"` + actualizado el
+  comment del barrel (ya no dice "domain tables still don't exist").
+- **Nuevo** `packages/db/migrations/0001_spicy_paibok.sql` (generado por `drizzle-kit generate`, con UNA
+  línea agregada a mano — ver "Extensión pgcrypto" abajo) + `migrations/meta/0001_snapshot.json` +
+  `migrations/meta/_journal.json` actualizado (entry `idx: 1`).
+- **Nuevo** `packages/db/src/seed.ts`: seed idempotente de la fila `connector` `kind='notion'`.
+- **Editado** `packages/db/package.json`: script nuevo `db:seed`.
+- **Editado** `packages/db/README.md`: sección "Seeding" nueva + nota sobre extensiones no gestionadas por
+  drizzle-kit + actualización del bloque "Status".
+
+Ningún otro archivo tocado. No se creó `node_role` (E3, igual que en T1). No se tocó `user_connector`,
+`subject` ni `connector_secret` (T3/T4).
+
+### El `.sql` generado (para revisión — contenido final tras el ajuste manual de pgcrypto)
+
+```sql
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";--> statement-breakpoint
+CREATE TYPE "public"."connector_kind" AS ENUM('notion', 'gdrive');--> statement-breakpoint
+CREATE TYPE "public"."node_type" AS ENUM('page', 'database', 'folder', 'file');--> statement-breakpoint
+CREATE TABLE "connector" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"kind" "connector_kind" NOT NULL,
+	"name" text,
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp DEFAULT now() NOT NULL,
+	CONSTRAINT "connector_kind_unique" UNIQUE("kind")
+);
+```
+
+Ruta: `packages/db/migrations/0001_spicy_paibok.sql`.
+
+### Decisiones (todas trazables a una convención existente o a un requisito explícito de la task)
+
+1. **`kind` es `NOT NULL UNIQUE`, no solo `connector_kind` a secas.** La task doc (01-tasks.md) no lo pide
+   explícitamente, pero sí pide "seed idempotente ... `ON CONFLICT DO NOTHING`" — sin una constraint única
+   sobre `kind`, `ON CONFLICT DO NOTHING` no tiene nada contra qué chocar y el seed insertaría una fila
+   nueva cada corrida (rompiendo la idempotencia que la propia task exige). `connector` es una tabla
+   catálogo (una fila por kind), así que `UNIQUE(kind)` es la lectura correcta del requisito, no una
+   ampliación de alcance. Documentado inline en `connector.ts`.
+   - **Nota de proceso:** generé la migración una primera vez sin el `UNIQUE`, la apliqué a la DB local,
+     noté el problema de idempotencia, y en vez de dejar dos migraciones (`0001` sin unique + `0002`
+     agregándolo) revertí a mano la migración aplicada localmente (`DROP TABLE`/`DROP TYPE` + borrar la fila
+     de `drizzle.__drizzle_migrations`), borré el `.sql`/snapshot generados, corregí el schema, y regeneré
+     limpio. Nada de esto tocó Postgres de otra sesión ni se commiteó — es la Postgres local de
+     docker-compose, y la migración nunca llegó a estar "revisada" antes del fix.
+2. **Timestamps: `timestamp` sin timezone, NO `timestamptz`.** El mensaje del coordinador decía
+   "timestamptz (seguí el patrón de auth.ts)" — pero el patrón real de `auth.ts` (`user.createdAt`/
+   `updatedAt`) usa `timestamp("created_at")` **sin** `{ withTimezone: true }`, que en Postgres es
+   `timestamp without time zone`, no `timestamptz`. La propia `01-tasks.md` (T2) tampoco menciona
+   `timestamptz` — solo dice "timestamps". Prioricé "seguí el patrón de auth.ts" (instrucción explícita y
+   más específica) sobre la palabra "timestamptz" del resumen del coordinador, para no introducir el primer
+   tipo de columna inconsistente del repo. Si se prefiere `timestamptz` de verdad, es un cambio de una
+   palabra en `connector.ts` + regenerar.
+3. **`.defaultRandom()` para `id`, no `default(sql\`gen_random_uuid()\`)`.** Verificado contra la doc oficial
+   de Drizzle (Context7, `/drizzle-team/drizzle-orm-docs`): `uuid().defaultRandom()` emite exactamente
+   `DEFAULT gen_random_uuid()` en el SQL generado — confirmado en el `.sql` de arriba. Mismo resultado que
+   pedía la task, sintaxis más idiomática que el escape hatch `sql`.
+4. **`name` nullable, sin default.** La task doc solo dice `name text` (sin `NOT NULL`); lo dejé opcional —
+   un connector kind podría no tener nombre de catálogo desde el día uno.
+5. **Extensión `pgcrypto`:** no está en la migración `0000` (confirmado leyéndola — no tiene
+   `CREATE EXTENSION`), así que se agrega acá. `drizzle-kit generate` **no** emite `CREATE EXTENSION` (no es
+   parte del diffing de schema de Drizzle — confirmado, no es una tabla/columna), así que se agregó **a
+   mano** como una línea al inicio del `.sql` generado, tal como indica la task ("agregala en esta
+   migración") y como el README de `@ally/db` ya documentaba como escape hatch aceptable. Nota técnica: en
+   Postgres 13+ `gen_random_uuid()` ya es nativo (no requiere `pgcrypto`) — la imagen local es
+   `pgvector/pgvector:pg16` — pero se agrega igual porque la task lo pide explícitamente como criterio de
+   aceptación, y es barato/idempotente (`IF NOT EXISTS`) y potencialmente útil para T4 (`connector_secret`,
+   que puede necesitar funciones cripto).
+6. **Seed como script aparte (`src/seed.ts`), no como parte de la migración SQL.** Los seeds de datos no
+   pertenecen al pipeline `generate → review → migrate` (eso es para *schema*, no *data*) — mismo criterio
+   que documenté en el README nuevo. `db:seed` es un script `package.json` nuevo, mismo patrón que
+   `db:generate`/`db:migrate` ya existentes.
+
+### Migración aplicada a Postgres local — verificación
+
+- Postgres local (`docker-compose.yml`, contenedor `ally-postgres-1`) ya tenía la migración `0000` (auth)
+  aplicada de una sesión anterior — confirmado vía
+  `select * from drizzle.__drizzle_migrations` (1 fila, tag `0000_wakeful_captain_cross`) antes de tocar nada.
+- `pnpm --filter @ally/db db:generate` → `migrations/0001_spicy_paibok.sql` (contenido arriba, ya con el
+  ajuste manual de `pgcrypto`).
+- `pnpm --filter @ally/db db:migrate` → aplicó sin error (`migrations applied successfully!`).
+- Verificado por inspección directa de Postgres (`psql` dentro del contenedor):
+  - `\d connector` → columnas y tipos exactos al `.sql`, más `connector_kind_unique UNIQUE CONSTRAINT btree (kind)`.
+  - `select typname, enumlabel, enumsortorder from pg_type join pg_enum ...` → confirma **orden exacto**:
+    `connector_kind`: `notion`(1), `gdrive`(2); `node_type`: `page`(1), `database`(2), `folder`(3), `file`(4).
+    **Coincide 1:1, mismo orden, con `ConnectorKind`/`NodeType` de T1 en `@ally/contracts`.**
+  - `select extname from pg_extension where extname='pgcrypto'` → 1 fila, extensión presente.
+- Seed: `pnpm --filter @ally/db db:seed` corrido dos veces seguidas —
+  1ª corrida: `seeded connector kind=notion (id=1bae5123-...)`.
+  2ª corrida: `connector kind=notion already present, skipped` (0 inserts, confirmado por
+  `select id, kind, name, created_at from connector` → **1 sola fila** tras las dos corridas).
+- `bun run typecheck` (tsc --noEmit) y `bun test` (suite existente de `@ally/db`, `index.test.ts`) en verde
+  tanto antes como después de la migración.
+
+### Fuera de alcance (respetado, no tocado)
+
+- `user_connector`, `subject`, `connector_secret` — T3/T4.
+- `node_role` — retirado por E3, no existe en ningún archivo.
+- `apps/*` — no tocado.
+
+### Commit
+
+**No se commiteó nada** — instrucción explícita del coordinador. `git log` sin cambios; todo queda en el
+working tree (`git status --short` lista `packages/contracts/*`, `packages/db/README.md`,
+`packages/db/migrations/meta/_journal.json`, `packages/db/package.json`, `packages/db/src/schema/index.ts`
+como modificados, y `packages/db/migrations/0001_spicy_paibok.sql` + `migrations/meta/0001_snapshot.json` +
+`packages/db/src/schema/connector.ts` + `packages/db/src/seed.ts` como nuevos) para que el usuario revise a
+ojo antes de commitear.
+
+### Follow-ups para T3
+
+- T3 (`user_connector`) referencia `connector.id` (FK) y `user.id` (FK `text`, cascade) — ambas tablas ya
+  existen y están migradas en la Postgres local, listas para la siguiente migración.
+- El `kind` único de `connector` significa que T3/T8 pueden resolver el `connector_id` de Notion con un
+  simple `SELECT id FROM connector WHERE kind='notion'` (sembrado por este seed) en vez de hardcodear un UUID.
+
+---
+
+## T3 — Migración: tabla `user_connector`
+
+**Estado:** implementado y aplicado a la Postgres local. **NO commiteado** — working tree para revisión
+del usuario (instrucción explícita del coordinador, igual que T2).
+
+### Corrección de spec aplicada (instrucción del coordinador, verificada contra el data-model)
+
+`01-tasks.md` (Rev 2, T3) lista `strategy_name`/`strategy_version` "por compatibilidad con el data-model".
+Releí `docs/architecture/01-data-model.md` §2 (`user_connector [ESPEJO/config]`) y su changelog de
+enmiendas Rev 3: la fila `E3` dice explícitamente *"se eliminan `strategy_name` y `strategy_version` (no
+hay strategy engine)... El pipeline Rev 2 de Notion (`01-tasks.md` T3) los listaba 'por compatibilidad'; ya
+no son necesarios y pueden omitirse en la migración."* Es una corrección textual del propio data-model
+maestro al pipeline específico — **no incluí esas dos columnas**. Confirmado antes de escribir código.
+
+### Qué se hizo
+
+- **Editado** `packages/db/src/schema/connector.ts` (mismo archivo que T2, agrupa el dominio `connector`
+  igual que `auth.ts` agrupa el suyo): agregada la tabla `userConnector` + imports nuevos (`sql` de
+  `drizzle-orm`; `index`, `uniqueIndex` de `drizzle-orm/pg-core`; `user` de `./auth` para la FK).
+- **Nuevo** `packages/db/migrations/0002_milky_korvac.sql` (generado por `drizzle-kit generate`, **sin**
+  ajustes manuales esta vez — a diferencia de T2, no hace falta ninguna extensión nueva) +
+  `migrations/meta/0002_snapshot.json` + `migrations/meta/_journal.json` actualizado (entry `idx: 2`).
+
+Ningún otro archivo tocado. No se creó `strategy_name`/`strategy_version` (ver corrección arriba). No se
+tocó `subject` ni `connector_secret` (T4), ni lógica OAuth/`SecretStore` (T6/T7), ni `apps/*`.
+
+### El `.sql` generado (para revisión, sin editar a mano)
+
+Ruta: `packages/db/migrations/0002_milky_korvac.sql`.
+
+```sql
+CREATE TABLE "user_connector" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"user_id" text NOT NULL,
+	"connector_id" uuid NOT NULL,
+	"credentials_ref" text NOT NULL,
+	"sync_cursor" text,
+	"workspace_id" text,
+	"workspace_name" text,
+	"last_synced_at" timestamp,
+	"disconnected_at" timestamp,
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
+ALTER TABLE "user_connector" ADD CONSTRAINT "user_connector_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "user_connector" ADD CONSTRAINT "user_connector_connector_id_connector_id_fk" FOREIGN KEY ("connector_id") REFERENCES "public"."connector"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "user_connector_userId_idx" ON "user_connector" USING btree ("user_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "user_connector_active_unique" ON "user_connector" USING btree ("user_id","connector_id","workspace_id") WHERE "user_connector"."disconnected_at" IS NULL;
+```
+
+### Decisiones
+
+1. **Partial unique index, no `UNIQUE` constraint plano.** Postgres no permite un `WHERE` en una
+   constraint `UNIQUE` — solo en un índice. Usé `uniqueIndex(...).on(...).where(sql\`...\`)` (sintaxis
+   confirmada contra la doc oficial de Drizzle vía Context7, `/drizzle-team/drizzle-orm-docs`) en vez de
+   `unique(...)`. El `.where()` referencia la columna vía `table.disconnectedAt` (no un string a mano), así
+   Drizzle la resuelve al nombre SQL correcto.
+2. **`connector_id` FK sin `onDelete` explícito** (→ `NO ACTION`, el default). Ni la task doc ni el
+   data-model piden cascade acá — solo `user_id` lo pide explícitamente (borrar un usuario debe arrastrar
+   sus conexiones; borrar un `connector` de catálogo, en cambio, nunca debería pasar en producción y si
+   pasa, mejor que falle ruidosamente que arrastre borrados silenciosos).
+3. **Timestamps: `timestamp` sin tz, otra vez.** El data-model maestro (§2, `user_connector`) etiqueta
+   `last_synced_at`/`disconnected_at`/`created_at`/`updated_at` como `timestamptz`, pero el mensaje del
+   coordinador reafirmó la decisión tomada en T2: `timestamp` sin tz es la convención de dominio para esta
+   y las próximas tablas. Seguí esa decisión (documentada inline en el comment de `userConnector`), no la
+   etiqueta del data-model doc.
+4. **`user_connector.ts` en el mismo archivo `connector.ts`**, no un módulo nuevo — mismo criterio que
+   `auth.ts` (un archivo por dominio, no por tabla). El barrel (`schema/index.ts`) ya cubre esto sin
+   cambios (`export * from "./connector"` ya estaba desde T2).
+5. **Índice `(user_id)` como `index()` plano**, separado del `uniqueIndex` parcial — sirve para lookups por
+   usuario en general (`GET /api/connectors`, T9), mientras que el unique parcial es específicamente la
+   regla de negocio "no dos conexiones activas al mismo workspace".
+
+### Migración aplicada a Postgres local — verificación
+
+- `pnpm --filter @ally/db db:generate` → `migrations/0002_milky_korvac.sql` (arriba, sin ediciones
+  manuales) → `pnpm --filter @ally/db db:migrate` → `migrations applied successfully!`.
+- **`user_id` es `text`:** confirmado por `\d user_connector` en `psql` — columna `user_id | text | not
+  null`.
+- **FK cascade:** confirmado en `\d user_connector` → `"user_connector_user_id_user_id_fk" FOREIGN KEY
+  (user_id) REFERENCES "user"(id) ON DELETE CASCADE`.
+- **Unique parcial:** confirmado en `\d user_connector` → `"user_connector_active_unique" UNIQUE, btree
+  (user_id, connector_id, workspace_id) WHERE disconnected_at IS NULL`.
+- **Verificación funcional** (no solo de catálogo): corrí un bloque `psql` envuelto en
+  `BEGIN; ... ROLLBACK;` (nada quedó persistido) que probó, contra la Postgres local real:
+  1. Insertar una fila activa `user_connector` para un usuario de prueba + el `connector` `notion` sembrado
+     en T2, `workspace_id='workspace-abc'`.
+  2. Insertar una **segunda** fila activa con la misma tripleta `(user_id, connector_id, workspace_id)` →
+     **rechazada** (`unique_violation`, capturado con `EXCEPTION WHEN unique_violation`), confirmando que el
+     índice parcial sí actúa como constraint activo.
+  3. `UPDATE ... SET disconnected_at = now()` sobre la primera fila (soft-disconnect) y luego insertar la
+     misma tripleta de nuevo → **aceptada** (2 filas totales), confirmando que un workspace se puede
+     reconectar tras desconectarlo, tal como pide la task.
+  4. `DELETE FROM "user"` del usuario de prueba → las 2 filas `user_connector` desaparecieron (cascade),
+     confirmado con `SELECT count(*)` → `0`.
+  5. `ROLLBACK` — verificado después con `SELECT count(*)` que no quedó ninguna fila de prueba ni en
+     `user` ni en `user_connector`, y que el `connector` sembrado en T2 sigue en 1 fila.
+- `bun run typecheck` (tsc --noEmit) y `bun test` (suite existente de `@ally/db`) en verde antes y después.
+
+### Fuera de alcance (respetado, no tocado)
+
+- `subject`, `connector_secret` — T4.
+- Lógica OAuth/`SecretStore` — T6/T7.
+- `strategy_name`/`strategy_version` — omitidas por la corrección de spec (ver arriba).
+- `apps/*` — no tocado.
+
+### Commit
+
+**No se commiteó nada** — instrucción explícita del coordinador, igual que T2. `git log` sin cambios
+(`8b0d1cb` sigue siendo HEAD). Nuevo en el working tree: `packages/db/migrations/0002_milky_korvac.sql`,
+`packages/db/migrations/meta/0002_snapshot.json`; modificado: `packages/db/src/schema/connector.ts`,
+`packages/db/migrations/meta/_journal.json`.
+
+### Follow-ups para T4
+
+- T4 (`subject` + `connector_secret`) referencia `user_connector.id` (FK) — ya migrada y lista.
+- `connector_secret` va a necesitar las mismas primitivas cripto que motivaron mantener `pgcrypto` en T2
+  (aunque PG16 no lo requiera para `gen_random_uuid()`, puede ser útil si T6 decide usar alguna función de
+  `pgcrypto` directamente en SQL en vez de solo AES-GCM en la capa de aplicación — a confirmar en T6).
+
+---
+
+## T4 — Migración: tablas `subject` (slim) + `connector_secret`
+
+**Estado:** implementado y aplicado a la Postgres local. **NO commiteado** — working tree para revisión
+del usuario. Con esta, quedan aplicadas las **3 migraciones de dominio del slice** (T2 `connector`, T3
+`user_connector`, T4 `subject`+`connector_secret`); sigue T5 (`connector-core`, sin código de app, solo
+interfaces).
+
+### Qué se hizo
+
+- **Editado** `packages/db/src/schema/connector.ts` (mismo archivo de dominio, tercera vez): agregadas
+  `subject` y `connectorSecret` + imports nuevos (`boolean`, `check`, `integer`, `unique` de
+  `drizzle-orm/pg-core`).
+- **Nuevo** `packages/db/migrations/0003_tense_sabretooth.sql` (generado, sin ediciones manuales) +
+  `migrations/meta/0003_snapshot.json` + `migrations/meta/_journal.json` actualizado (entry `idx: 3`).
+
+Ningún otro archivo tocado. Sin `hierarchy_node` (retirada, E3). No se tocó lógica OAuth/cifrado (T6/T7),
+`unit`/`source`/`syllabus`/`atom` (fases futuras), ni `apps/*`.
+
+### El `.sql` generado (para revisión, sin editar a mano)
+
+Ruta: `packages/db/migrations/0003_tense_sabretooth.sql`.
+
+```sql
+CREATE TABLE "connector_secret" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"user_connector_id" uuid NOT NULL,
+	"ciphertext" text NOT NULL,
+	"iv" text NOT NULL,
+	"auth_tag" text NOT NULL,
+	"key_id" text NOT NULL,
+	"scheme_version" integer NOT NULL,
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp DEFAULT now() NOT NULL,
+	CONSTRAINT "connector_secret_user_connector_unique" UNIQUE("user_connector_id")
+);
+--> statement-breakpoint
+CREATE TABLE "subject" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"user_id" text NOT NULL,
+	"user_connector_id" uuid NOT NULL,
+	"external_id" text NOT NULL,
+	"external_parent_id" text,
+	"node_type" "node_type" NOT NULL,
+	"name" text NOT NULL,
+	"imported" boolean DEFAULT false NOT NULL,
+	"processing_status" text DEFAULT 'pending' NOT NULL,
+	"last_synced_at" timestamp,
+	"deleted_at" timestamp,
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp DEFAULT now() NOT NULL,
+	CONSTRAINT "subject_user_connector_external_unique" UNIQUE("user_connector_id","external_id"),
+	CONSTRAINT "subject_processing_status_check" CHECK ("subject"."processing_status" in ('pending','discovering','inferring','embedding','matching','ready','error'))
+);
+--> statement-breakpoint
+ALTER TABLE "connector_secret" ADD CONSTRAINT "connector_secret_user_connector_id_user_connector_id_fk" FOREIGN KEY ("user_connector_id") REFERENCES "public"."user_connector"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "subject" ADD CONSTRAINT "subject_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "subject" ADD CONSTRAINT "subject_user_connector_id_user_connector_id_fk" FOREIGN KEY ("user_connector_id") REFERENCES "public"."user_connector"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "subject_userConnectorId_idx" ON "subject" USING btree ("user_connector_id") WHERE "subject"."deleted_at" IS NULL;
+```
+
+### Decisiones
+
+1. **`node_type` y `name` `NOT NULL` en `subject`** — el mensaje del coordinador para T4 no repitió
+   explícitamente "NOT NULL" en esas dos líneas (sí lo hizo para `external_id`/`imported`), pero
+   `docs/architecture/01-data-model.md` §3 (la fuente canónica citada para esta tarea) las marca `NOT NULL`
+   sin ambigüedad. Seguí el data-model. **Implicancia para T8:** `discoverSubjects` va a tener que resolver
+   un `name` no-nulo antes de insertar (p.ej. fallback `"Untitled"` si Notion no devuelve título) — el
+   contrato Zod `SubjectCandidate.title` (T1) se mantiene `nullable` a propósito porque es la forma en la
+   que el conector *recibe* el título crudo de Notion, distinta de cómo se *persiste* en `subject.name`.
+   Documentado acá como follow-up explícito para T8, no lo resolví yo (fuera de alcance de T4).
+2. **`processing_status` como `text` + `CHECK`, no el enum SQL completo** — tal como pide la task doc y el
+   data-model §0 (que además documenta el enum "fuente" con los 7 valores para cuando se promueva). Valores
+   del CHECK con el rename de E3 ya aplicado (`mapping`→`discovering`): `pending|discovering|inferring|
+  embedding|matching|ready|error`. Verificado en Postgres que el CHECK realmente rechaza un valor inválido
+   (ver "Verificación funcional" abajo).
+3. **`UNIQUE(user_connector_id, external_id)` es un constraint plano** (`unique()`), **no** un índice parcial
+   con `WHERE deleted_at IS NULL` — a diferencia del índice de performance
+   (`subject_userConnectorId_idx`, que sí es parcial). Es intencional: el upsert idempotente de T8 debe
+   chocar contra la fila **aunque esté soft-deleted**, para poder "revivirla" (`UPDATE ... SET deleted_at =
+   NULL`) en vez de crear una fila duplicada cuando una materia reaparece en un re-sync. Confirmado con el
+   test funcional (ver abajo): el segundo insert con el mismo `external_id` actualizó la fila existente en
+   vez de crear una segunda.
+4. **`connector_secret`: las 5 columnas de payload son `NOT NULL`** — un `connector_secret` solo se escribe
+   como una unidad atómica desde `SecretStore.put` (T6); no existe un estado parcial válido (ciphertext sin
+   iv, por ejemplo, sería un bug, no un dato legítimo).
+5. **`connector_secret`: agregué `UNIQUE(user_connector_id)`** — la task doc me pidió evaluar esto
+   explícitamente contra cómo T6 va a usar `put`/`get`. Razonamiento (documentado también inline en el
+   schema para que T6 lo confirme o lo objete): `credentials_ref` vive en `user_connector` y nada en el
+   diseño de T7/T8 describe actualizar ese puntero tras el OAuth callback inicial — el refresh de token
+   (T8, `grant_type=refresh_token` ante 401) re-autentica la **misma** conexión, no crea una nueva. Eso
+   implica que `SecretStore.put` en un refresh debe hacer `UPDATE` en la fila existente (mismo `id`, mismo
+   `credentials_ref`), no insertar una segunda — así que "como mucho una fila por `user_connector_id`" es el
+   único estado válido, y el constraint lo hace exigible en vez de solo asumido. Si T6 diseña `put` distinto
+   (p.ej. siempre inserta y rota el ref), este constraint hay que revisarlo ahí — dejé la nota explícita en
+   el comment del schema para que no se pierda esa dependencia entre tareas.
+6. **Timestamps: `timestamp` sin tz, tercera vez.** Reafirmado por el coordinador para T4; igual que T2/T3,
+   diverge a propósito de la etiqueta `timestamptz` de `docs/architecture/01-data-model.md` §3.
+7. **Ownership real vía `user_connector_id` (cascade), `user_id` desnormalizado.** Documentado inline: un
+   `subject` no puede existir sin su `user_connector`, así que esa es la FK que cascadea; `user_id` es la
+   columna de tenant desnormalizada que exige D4 (multi-tenant) en toda tabla de dominio, pero no es la
+   ruta de integridad referencial primaria.
+
+### Migración aplicada a Postgres local — verificación
+
+- `pnpm --filter @ally/db db:generate` → `migrations/0003_tense_sabretooth.sql` (arriba, sin ediciones
+  manuales) → `pnpm --filter @ally/db db:migrate` → `migrations applied successfully!`.
+- **Sin `hierarchy_node_id`:** confirmado por inspección del `.sql` y de `\d subject` — la columna no existe
+  en ningún lado.
+- **FKs cascade:** confirmado en `\d subject` → `subject_user_id_user_id_fk ... ON DELETE CASCADE` y
+  `subject_user_connector_id_user_connector_id_fk ... ON DELETE CASCADE`; en `\d connector_secret` →
+  `connector_secret_user_connector_id_user_connector_id_fk ... ON DELETE CASCADE`.
+- **CHECK:** confirmado en `\d subject` → `subject_processing_status_check CHECK (processing_status = ANY
+  (ARRAY[...7 valores...]))`.
+- **Unique + índice parcial:** confirmado en `\d subject` → `subject_user_connector_external_unique UNIQUE
+  CONSTRAINT btree (user_connector_id, external_id)` (plano) y `subject_userConnectorId_idx btree
+  (user_connector_id) WHERE deleted_at IS NULL` (parcial, separado).
+- **`connector_secret` unique:** confirmado en `\d connector_secret` →
+  `connector_secret_user_connector_unique UNIQUE CONSTRAINT btree (user_connector_id)`.
+- **Verificación funcional** (bloque `psql` con `BEGIN; ... ROLLBACK;`, nada quedó persistido — confirmado
+  después con conteos en 0 salvo el seed de T2): usando el `user`/`user_connector` de prueba de T3 más un
+  `id` fijo para el `user_connector`:
+  1. Insert de `subject` (`external_id='page-abc'`) vía `INSERT ... ON CONFLICT (user_connector_id,
+     external_id) DO UPDATE` → 1 fila.
+  2. **Mismo `external_id` insertado de nuevo** (simulando un re-sync) con un `name` distinto → **sigue
+     siendo 1 sola fila**, y el `name` quedó actualizado al segundo valor (`"Cálculo I (renamed)"`) —
+     confirma el upsert idempotente sobre el `UNIQUE(user_connector_id, external_id)`.
+  3. `UPDATE subject SET deleted_at = now()` (soft-delete, simula P10) — la fila sigue existiendo y sigue
+     ocupando la unique key (tal como exige el diseño, ver decisión #3).
+  4. Insert con `processing_status='not-a-real-status'` → **rechazado** (`check_violation`, capturado con
+     `EXCEPTION WHEN check_violation`), confirmando que el CHECK constraint es real.
+  5. Insert de un segundo `connector_secret` para el mismo `user_connector_id` → **rechazado**
+     (`unique_violation`), confirmando `UNIQUE(user_connector_id)`.
+  6. `DELETE FROM user_connector` (la conexión) → **0 filas** restantes tanto en `subject` como en
+     `connector_secret` para ese `user_connector_id` — confirma que ambas cascadean correctamente desde
+     `user_connector`, no solo desde `user`.
+  7. `ROLLBACK` — verificado después que `user`/`user_connector`/`subject`/`connector_secret` volvieron a 0
+     filas de prueba, y `connector` sigue en 1 fila (el seed de T2, intacto).
+- `bun run typecheck` (tsc --noEmit) y `bun test` (suite existente de `@ally/db`) en verde antes y después.
+
+### Fuera de alcance (respetado, no tocado)
+
+- `hierarchy_node` — retirada (E3), no existe.
+- `unit`/`source`/`syllabus`/`atom` — fases futuras, no tocadas.
+- Lógica de cifrado del `SecretStore` — T6 (acá solo el schema que la va a respaldar).
+- `apps/*` — no tocado.
+
+### Commit
+
+**No se commiteó nada.** `git log` sin cambios (`8b0d1cb` sigue siendo HEAD). Nuevo en el working tree:
+`packages/db/migrations/0003_tense_sabretooth.sql`, `packages/db/migrations/meta/0003_snapshot.json`;
+modificado: `packages/db/src/schema/connector.ts`, `packages/db/migrations/meta/_journal.json`.
+
+### Follow-ups para T5+
+
+- **Para T8 (discoverSubjects):** resolver `subject.name` no-nulo con un fallback razonable cuando Notion no
+  da título (ver decisión #1). El contrato `SubjectCandidate.title` sigue nullable a nivel wire; la
+  resolución del fallback es responsabilidad de la capa de persistencia (T8), no del contrato (T1) ni del
+  schema (T4).
+- **Para T6 (SecretStore):** confirmar que `put` en el camino de refresh hace `UPDATE` in-place sobre el
+  `connector_secret` existente (mismo `id`/`credentials_ref`), no un insert nuevo — el `UNIQUE(user_connector_id)`
+  de T4 asume esto (ver decisión #5). Si T6 necesita un diseño distinto (rotar el `id`/ref), esta constraint
+  debe revisarse ahí, no ignorarse.
+- Con T2+T3+T4 aplicadas, el schema completo del slice (`connector`, `user_connector`, `subject`,
+  `connector_secret`) ya está en la Postgres local — T5 (`connector-core`, interfaces sin implementación) no
+  depende de más migraciones.
+
+---
+
+## T5 — `packages/connector-core`: interfaces (tipos, sin implementación)
+
+**Estado:** implementado, test-first (a nivel de tipos), `bun test` y `tsc --noEmit` en verde. **NO
+commiteado.** Package nuevo, cero código de implementación real — solo el molde + interfaces.
+
+### Qué se hizo
+
+- **Nuevo** `packages/connector-core/package.json` (`@ally/connector-core`, `workspace:*` → `@ally/contracts`)
+  — copiado del molde exacto de `packages/contracts`/`packages/intelligence` (mismos scripts
+  `typecheck`/`test`, mismas `devDependencies`).
+- **Nuevo** `packages/connector-core/tsconfig.json` — idéntico byte a byte al de los otros packages
+  (confirmado con `diff`).
+- **Nuevo** `packages/connector-core/src/types.ts` — `ConnectorCredentials`, `DiscoveredSubject`,
+  `Connector`, `SecretStore`.
+- **Nuevo** `packages/connector-core/src/types.test.ts` — test-first, ver "Test-first" abajo.
+- **Nuevo** `packages/connector-core/src/index.ts` — barrel, `export * from "./types"`.
+- **Nuevo** `packages/connector-core/README.md`.
+- **Efecto lateral esperado:** `pnpm install` (necesario para que `tsc` del nuevo package resuelva
+  `@ally/contracts` vía el symlink del workspace) tocó `pnpm-lock.yaml` — solo linkea el package nuevo, no
+  cambia ninguna versión de dependencia externa.
+
+Ningún otro archivo tocado. Cero implementación de Notion (T7/T8), cero implementación de `SecretStore`
+(T6), sin `HierarchyStrategy` (retirada por E3), sin dependencia de Hono ni del SDK de Notion.
+
+### Firmas finales
+
+```ts
+export interface ConnectorCredentials {
+  accessToken: string;
+  refreshToken?: string;
+  workspaceId?: string;
+  workspaceName?: string;
+  raw?: Record<string, unknown>;
+}
+
+export interface DiscoveredSubject {
+  externalId: string;
+  externalParentId: string | null;
+  nodeType: NodeType;          // de @ally/contracts
+  title: string | null;
+  possiblyNested?: boolean;
+  raw?: Record<string, unknown>;
+}
+
+export interface Connector {
+  readonly kind: ConnectorKind;                                             // de @ally/contracts
+  buildAuthorizationUrl(input: { state: string; redirectUri: string }): string;
+  exchangeCode(input: { code: string; redirectUri: string }): Promise<ConnectorCredentials>;
+  refresh?(credentials: ConnectorCredentials): Promise<ConnectorCredentials>;
+  listTopLevel(credentials: ConnectorCredentials): AsyncIterable<DiscoveredSubject>;
+}
+
+export interface SecretStore {
+  put(credentials: ConnectorCredentials, ref?: string): Promise<string>;
+  get(ref: string): Promise<ConnectorCredentials>;
+  delete(ref: string): Promise<void>;
+}
+```
+
+### La decisión pedida explícitamente: `SubjectCandidate` vs. shape pre-persistencia
+
+**Resolución: tipo nuevo, `DiscoveredSubject`, vive en `connector-core` (no en `@ally/contracts`), NO se
+reusa `SubjectCandidate`.**
+
+Justificación:
+1. **Shapes distintos por una razón estructural, no cosmética.** `SubjectCandidate` (T1,
+   `@ally/contracts`) carga `id` — la PK que Postgres asigna recién al hacer el upsert de `subject`
+   (T4/T8). `listTopLevel` corre **antes** de cualquier escritura a DB. Reusar `SubjectCandidate` acá
+   forzaría o (a) un `id` falso/inventado en memoria (una mentira sobre qué representa el campo), o (b)
+   volver `id` opcional en el contrato de wire — debilitando ese tipo para **todo** consumidor
+   (`apps/web` incluido) para acomodar un estado interno del backend que ningún frontend ve jamás.
+2. **Dirección de dependencia = el flujo real.** T8's `discoverSubjects` toma `DiscoveredSubject[]` (o,
+   con la firma final, un `AsyncIterable<DiscoveredSubject>`), hace upsert de `subject`, y **recién
+   después** produce `SubjectCandidate`s (con `id`) para el `SubjectCandidatesResponse` de T9. Es un
+   mapeo unidireccional: pre-persistencia → persistencia → wire. Que existan dos tipos distintos para
+   dos estados distintos del dato es correcto, no redundante.
+3. **Dónde vive:** `connector-core`, no `contracts`. `@ally/contracts` es específicamente el lugar de
+   contratos de **wire/HTTP** compartidos con `apps/web` (así lo dice el propio CLAUDE.md: "shared Zod
+   schemas... consumed by both api and web"). `DiscoveredSubject` **nunca** cruza el límite HTTP — es
+   vocabulario interno de la abstracción del conector, consumido únicamente por la futura impl de T8
+   dentro de `apps/api`. Ponerlo en `contracts` sería exponerlo a un consumidor (`apps/web`) que jamás lo
+   necesita.
+4. **Nombre deliberadamente distinto del pseudocódigo del arch doc.** El arch doc (§5.3) nombra esta
+   misma idea `SubjectCandidate` en su pseudocódigo — pero ese nombre ya está tomado por el contrato Zod
+   de T1 con un significado distinto (la fila persistida). Usar el mismo nombre para dos shapes
+   distintos en el mismo codebase sería una trampa esperando pasar (imports ambiguos, refactors que
+   mezclan uno con otro). Elegí `DiscoveredSubject` (nombre sugerido por el propio coordinador) y lo dejé
+   documentado inline en el comment del tipo.
+
+### `listTopLevel`: `AsyncIterable`, no `Promise<array>`
+
+El mensaje del coordinador sugería "`Promise<...>` de los candidatos descubiertos", pero el arch doc (§5.3,
+ya aprobado) fija explícitamente `listTopLevel(creds): AsyncIterable<SubjectCandidate>`. Prioricé la firma
+ya aprobada en la arquitectura (mismo criterio que en T2/T3/T4: cuando el resumen del coordinador y un doc
+más específico difieren, gana el doc más específico/aprobado) — y además tiene una justificación técnica
+propia, no solo "porque el doc lo dice": `POST /v1/search` de Notion pagina por cursor y tiene rate limit
+(~3 rps, 429+`Retry-After`, T8). Un `AsyncIterable` deja que la impl concreta (T8) throttlee entre páginas y
+que `discoverSubjects` consuma/haga upsert incrementalmente, en vez de forzar a toda implementación a
+bufferear el workspace completo en memoria antes de devolver nada. Documentado inline en el comment de
+`Connector`.
+
+### `SecretStore.put`: resuelve el follow-up abierto de T4
+
+El arch doc (§5.3) escribe `put(ref, creds)` en su pseudocódigo — `ref` primero. En TypeScript real un
+parámetro opcional no puede preceder a uno obligatorio, así que quedó `put(credentials, ref?)`. Mismo
+significado: pasar un `ref` **existente** → actualiza esa fila en el lugar (el camino de refresh de token:
+`Connector.refresh` devuelve credenciales nuevas para la **misma** conexión, nunca crea una nueva); omitir
+`ref` → crea un secreto nuevo y devuelve su ref recién generado. Esto **resuelve explícitamente** el
+follow-up que dejé abierto en el dev log de T4 sobre si `SecretStore.put` en el camino de refresh hace
+`UPDATE` in-place — la firma ahora lo deja inequívoco a nivel de interfaz; T6 debe implementarlo así para
+que se sostenga el `UNIQUE(user_connector_id)` de `connector_secret`.
+
+### Test-first (patrón de type-testing elegido)
+
+El repo no tiene una librería de type-testing (`tsd`/`expect-type`) ni un patrón `.test-d.ts` previo. Elegí
+el mínimo que sí existe en todo el repo: el par `bun test` + `tsc --noEmit` (`typecheck`), ya establecido
+como scripts gemelos en cada package. `src/types.test.ts` construye objetos fake **tipados explícitamente**
+como cada interfaz exportada (`fakeConnector: Connector`, `fakeSecretStore: SecretStore`, etc.) con
+aserciones de runtime triviales sobre esos fakes.
+
+**Cómo se dividen las garantías:**
+- **`bun test`** prueba que los fakes se comportan como dice su tipo declarado (ej. `listTopLevel` sí itera
+  con `for await`, `put` sí devuelve el `ref` esperado según se pase o no) — Bun **no** type-chequea en
+  runtime (confirmado: los `import type` se borran al transpilar, así que `bun test` pasó igual incluso con
+  `types.ts` temporalmente ausente).
+- **`bun run typecheck`** es el gate real contra drift de forma — confirmado moviendo `types.ts` fuera del
+  package: `tsc --noEmit` falló con `Cannot find module './types'` (rojo real, en `index.ts` y en
+  `types.test.ts`), y al restaurar `types.ts` volvió a verde limpio. Cualquier cambio futuro de forma en una
+  interfaz (campo renombrado, método con otra firma) rompe la asignación del fake object literal
+  correspondiente y `tsc` lo va a señalar con el número de línea exacto.
+
+**Test-first real, no solo nominal:** escribí `types.test.ts` primero, **moví `types.ts` a un archivo
+temporal fuera del package**, confirmé el rojo (`tsc --noEmit` → 2 errores `Cannot find module './types'` +
+varios `implicitly has an 'any' type'` derivados de esa ausencia), y recién ahí restauré `types.ts` y
+confirmé verde — mismo rigor que el `bun test` real-rojo-antes-de-escribir de T1, adaptado a que acá "rojo"
+es un fallo de compilación, no de aserciones en runtime (correcto para una tarea "sin lógica").
+
+### Resultado
+
+```
+cd packages/connector-core
+bun run typecheck   → limpio (tsc --noEmit sin errores)
+bun test             → 13 pass / 0 fail / 18 expect() calls
+```
+
+Y no rompió nada existente: `packages/contracts` (29 pass) y `packages/db` (1 pass) siguen en verde tras el
+`pnpm install` que linkeo el package nuevo.
+
+### Fuera de alcance (respetado, no tocado)
+
+- Implementación concreta de Notion (`Connector` real) — T7/T8.
+- Implementación de `SecretStore` contra `connector_secret` — T6.
+- `HierarchyStrategy` — retirada por E3, no existe.
+- Cualquier dependencia de Hono o del SDK de Notion — `connector-core` solo depende de
+  `@ally/contracts` (vía `import type`, sin costo de runtime).
+- `apps/*` — no tocado.
+
+### Commit
+
+**No se commiteó nada.** `git log` sin cambios (`8b0d1cb` sigue siendo HEAD). Nuevo en el working tree:
+todo `packages/connector-core/`; modificado: `pnpm-lock.yaml` (efecto lateral de linkear el package nuevo
+al workspace, necesario para que `tsc` resuelva `@ally/contracts`).
+
+### Follow-ups para T6/T7/T8
+
+- **T6** debe implementar `SecretStore` contra `connector_secret` respetando el contrato `put(creds, ref?)`
+  recién fijado: `ref` presente → `UPDATE` de esa fila; `ref` ausente → `INSERT` + devolver el nuevo
+  `secret://connector/{id}`. Esto es lo que sostiene `UNIQUE(user_connector_id)` de T4.
+- **T7/T8** implementan `Connector` para Notion contra esta interfaz exacta — en particular,
+  `listTopLevel` debe devolver un `AsyncIterable<DiscoveredSubject>` real (generador async que
+  pagina/throttlea internamente), no un array ya resuelto.
+- **T8** mapea `DiscoveredSubject` → fila `subject` → (tras upsert) `SubjectCandidate` — y ahí es donde debe
+  resolver el fallback de `name` no-nulo (follow-up ya anotado en T4) a partir de
+  `DiscoveredSubject.title` (que sí puede ser `null`).
+
+---
+
+## T6 — `SecretStore`: impl dev (AES-256-GCM) contra `connector_secret`
+
+**Estado:** implementado, test-first, `bun test` (unit + integración contra Postgres real) y
+`tsc --noEmit` en verde. **NO commiteado.**
+
+### Qué se hizo
+
+- **Nuevo** `packages/connector-core/src/env.ts` — env fail-fast (Zod) para `CONNECTOR_SECRET_KEY`.
+- **Nuevo** `packages/connector-core/src/env.test.ts` — test-first (rojo real confirmado moviendo `env.ts`
+  antes de restaurarlo, mismo patrón que T5).
+- **Nuevo** `packages/connector-core/src/secret-store.ts` — `AesGcmSecretStore` (impl de `SecretStore`) +
+  `createDevSecretStore()` (factory que la conecta a `@ally/db` real + `process.env`).
+- **Nuevo** `packages/connector-core/src/secret-store.test.ts` — test-first (rojo real: `Cannot find
+  module './secret-store'` confirmado antes de escribir la impl), integración contra la Postgres local.
+- **Editado** `packages/connector-core/src/types.ts` — **una** modificación a la interfaz `SecretStore` de
+  T5 (`put` gana un parámetro `userConnectorId` obligatorio) — ver "Cambio a la interfaz de T5" abajo.
+- **Editado** `packages/connector-core/src/types.test.ts` — fakes de `SecretStore` actualizados a la nueva
+  firma (sin cambiar el resto del archivo).
+- **Editado** `packages/connector-core/src/index.ts` — barrel ahora también `export * from
+  "./secret-store"`.
+- **Editado** `packages/connector-core/package.json` — dependencias nuevas: `@ally/db` (workspace),
+  `drizzle-orm` (uso directo de `eq`/`and`, no solo transitivo vía `@ally/db`), `zod` (env).
+- **Nuevo** `packages/connector-core/.env.example`.
+- **Editado** `packages/connector-core/README.md` — reescrito para cubrir T5+T6 (layout, ubicación de la
+  impl, el cambio de firma, el esquema de cifrado, la costura KMS de prod, rotación de claves, testing).
+
+Ningún otro archivo tocado. Sin impl de Notion (T7/T8), sin KMS real, sin `apps/web`.
+
+### Ubicación de la impl: `connector-core`, no `apps/api` ni un package nuevo
+
+Seguí la intuición del coordinador, con justificación propia (documentada también en el README):
+`connector-core` ya es el hogar nombrado de la abstracción del conector (T5) y no dependía de nada
+Hono-específico; agregarle `@ally/db` no rompe eso (`@ally/db` tampoco depende de un framework HTTP). Un
+package nuevo (`@ally/secret-store`) partiría una sola interfaz con una sola implementación en dos
+packages — exactamente lo que arch §5.3 llama "anti-sobre-abstracción". `apps/api` también hubiera
+funcionado, pero el propio README de T5 ya decía explícitamente "Not here: ... the SecretStore
+implementation" — dejarlo en connector-core hace que esa afirmación se mantenga consistente y la impl
+queda al lado de la interfaz que implementa.
+
+### Firma final de `put` — y el cambio a la interfaz de T5
+
+```ts
+export interface SecretStore {
+  put(userConnectorId: string, credentials: ConnectorCredentials, ref?: string): Promise<string>;
+  get(ref: string): Promise<ConnectorCredentials>;
+  delete(ref: string): Promise<void>;
+}
+```
+
+**Qué cambió respecto a T5:** la firma original era `put(credentials, ref?)`. Le agregué
+`userConnectorId` como **primer parámetro obligatorio**.
+
+**Por qué (no es un hack, es una corrección de una omisión real):** `connector_secret.user_connector_id`
+es una FK `NOT NULL` (T4) — una fila de secreto nueva no puede insertarse sin saber a qué conexión
+pertenece, así que `put` necesita ese dato en el camino de creación (`ref` ausente). Lo agregué también al
+camino de actualización (no solo al de creación) por dos razones: (1) una sola firma consistente para
+ambos casos, y (2) la impl puede verificar defensivamente que el `ref` recibido realmente pertenece a la
+`userConnectorId` reclamada antes de mutarlo (ver el `and(eq(id, ...), eq(userConnectorId, ...))` en
+`AesGcmSecretStore.put` — un chequeo barato contra mezclas cross-tenant, en vez de asumir la invariante
+sin verificarla). Esto también es una desviación mínima y justificada respecto al pseudocódigo del arch
+doc (`put(ref, creds)`, que — igual que la firma original de T5 — nunca contempló la FK). `get`/`delete`
+quedaron intactos.
+
+### Decisiones de diseño
+
+1. **Encoding de `CONNECTOR_SECRET_KEY`: hex, 64 caracteres exactos.** Elegido porque
+   `openssl rand -hex 32` lo produce directamente (sin problemas de padding/URL-safety de base64).
+   Validado con Zod (`regex` + longitud exacta) — falla claro al boot, no en el primer cifrado.
+2. **IV de 12 bytes aleatorios por operación** (`crypto.randomBytes(12)`) — el largo recomendado por
+   NIST SP 800-38D para GCM. Nunca reusado (uno nuevo por cada `put`, incluso en el camino de update).
+3. **Plaintext = `JSON.stringify(credentials)` completo**, no campo por campo — más simple, y
+   `ConnectorCredentials` ya es un objeto chico sin campos que ameriten cifrado diferenciado.
+4. **`ciphertext`/`iv`/`authTag` en base64** en las columnas `text` — encoding estándar para datos
+   binarios en columnas de texto, evita duplicar el tamaño que tendría hex para el ciphertext (que puede
+   ser más largo que iv/authTag).
+5. **`key_id` es una constante (`"dev-env-key"`), no un env var nuevo.** El alcance de T6 solo pedía UN
+   env var (`CONNECTOR_SECRET_KEY`); no agregué un segundo env var especulativo para algo que hoy no
+   rota. `key_id` igual se persiste por fila (tal como pide el acceptance criteria) para que la futura
+   rotación tenga de dónde partir sin migración de esquema.
+6. **`scheme_version` hardcodeado a `1`** en código (no en env) — es una propiedad del esquema de
+   cifrado que implementa el código, no una config de despliegue. `get` rechaza cualquier
+   `scheme_version` que no sea `1` con un error claro, en vez de intentar decodificar a ciegas — esto es
+   lo que deja la puerta abierta a un futuro `scheme_version=2` (KMS) sin romper filas viejas.
+7. **Sin `try/catch` alrededor de la desencriptación GCM.** El error nativo de `node:crypto` cuando el
+   auth tag no valida (`Unsupported state or unable to authenticate data`) ya no contiene ni plaintext ni
+   key material — envolverlo en un `catch` solo para re-lanzar un mensaje "propio" arriesgaría
+   accidentalmente interpolar algo sensible en el mensaje nuevo. Dejarlo propagar tal cual es la opción
+   más segura. Verificado con un test dedicado (ver abajo).
+8. **`get` valida `scheme_version` antes de intentar desencriptar** — si en el futuro conviven filas
+   `scheme_version=1` (AES-GCM env) y `=2` (KMS), esto evita que `get` intente aplicar el esquema
+   equivocado silenciosamente.
+
+### Test-first (rojo real, confirmado dos veces)
+
+- **`env.test.ts`**: escrito antes que `env.ts`; moví `env.ts` a un archivo temporal, confirmé
+  `Cannot find module './env'`, restauré, confirmé verde. Además encontré y corregí dos bugs reales en
+  mis propios fixtures durante el proceso (documentado para que quede el rastro): un key hex de prueba
+  mal contado (62 en vez de 64 caracteres, lo cual hacía que el test "too long" en realidad probara un
+  valor ahora válido) — lo arreglé generando el fixture con `"ab".repeat(32)` en vez de tipear un literal
+  a mano, precisamente para que la longitud sea correcta por construcción; y un test que esperaba el
+  mensaje de `openssl rand -hex 32` también para el caso "env var ausente", cuando en Zod el chequeo base
+  de tipo (`string` faltante) se dispara **antes** que el `.regex()` que lleva el mensaje custom — igual
+  que el precedente ya establecido en `packages/auth/src/env.ts` (sus propios tests solo verifican que el
+  nombre del campo aparece en el caso "falta", no el mensaje custom). Ajusté el test para verificar el
+  mensaje `openssl` solo en el caso de formato inválido (que sí llega al `.regex()`), no en el de campo
+  ausente.
+- **`secret-store.test.ts`**: escrito antes que `secret-store.ts`; confirmé rojo real
+  (`Cannot find module './secret-store'`) corriendo `bun test src/secret-store.test.ts` contra el archivo
+  inexistente, luego implementé. Durante la primera corrida en verde encontré un bug de **diseño del
+  test** (no de la impl): varios `it()` reusaban el mismo `userConnectorId` para llamar `put` sin `ref`
+  (camino de creación) en más de un test — cada `INSERT` sin `ref` intenta crear una fila nueva, y la
+  segunda/tercera vez chocaba contra `UNIQUE(user_connector_id)` de T4 **correctamente** (no era un bug de
+  `AesGcmSecretStore`, era la constraint haciendo su trabajo). Arreglé el fixture: un helper
+  `createUserConnector(workspaceId)` que crea una fila `user_connector` fresca por cada test que necesita
+  un `put` de creación independiente, dejando solo el test de "update in-place" reusando intencionalmente
+  la misma conexión (que es justamente el escenario que ese test quiere probar).
+
+### Resultado de `bun test` — casos cubiertos
+
+```
+cd packages/connector-core
+bun run typecheck   → limpio
+bun test             → 27 pass / 0 fail / 41 expect() calls (3 archivos: types.test.ts, env.test.ts,
+                       secret-store.test.ts)
+```
+
+`secret-store.test.ts` (7 casos, contra la Postgres local real — requiere `docker compose up -d` +
+migraciones T2/T3/T4 + seed de T2):
+1. `put → get` devuelve credenciales idénticas (roundtrip completo, incluye `refreshToken`/`workspaceId`/
+   `workspaceName`/`raw`).
+2. `credentials_ref` tiene la forma documentada `secret://connector/{uuid}`.
+3. **El `ciphertext`/`iv`/`authTag` almacenados NUNCA contienen el token en claro** — leí la fila real de
+   `connector_secret` vía `db.query.connectorSecret.findFirst` y hice `expect(...).not.toContain(accessToken)`
+   sobre las tres columnas (no un grep textual sobre un dump, pero equivalente: aserción directa contra el
+   valor persistido).
+4. `put` con un `ref` existente actualiza la fila in-place: mismo `ref` devuelto, **exactamente 1 fila**
+   en `connector_secret` para esa `userConnectorId` tras dos `put`s, y el `get` posterior refleja las
+   credenciales rotadas (no las originales) — prueba el camino de refresh de token sin violar
+   `UNIQUE(user_connector_id)`.
+5. `delete` borra la fila — `get` posterior del mismo ref rechaza.
+6. `get` de un ref que nunca existió falla con un mensaje claro (`/no secret found/i`), sin acceso a
+   ninguna fila real.
+7. **El token nunca aparece en un mensaje de error**: corrompí a mano el `authTag` de una fila real
+   (vía `db.update`, bypaseando la impl) para forzar un fallo de autenticación GCM en el siguiente `get`,
+   y confirmé que el `.message` del error resultante no contiene ni el `accessToken` ni el `refreshToken`
+   originales.
+
+`env.test.ts` (7 casos, sin DB): happy path (hex válido, mayúsculas), y fail-fast (ausente, corto, largo,
+no-hex, mensaje con `openssl rand -hex 32` en el caso de formato inválido).
+
+Verificado además que no rompió nada existente: `packages/contracts` (29 pass), `packages/db` (1 pass) y
+`packages/auth` (`typecheck` limpio) siguen en verde.
+
+### Limpieza de datos de prueba
+
+`afterAll` borra el `user` sembrado (`t6-seed-*`); el `ON DELETE CASCADE` de T3 (`user_connector.user_id`)
+y T4 (`subject.user_connector_id`, `connector_secret.user_connector_id`) se encarga del resto. Verificado
+por conteo directo en `psql` tras correr la suite: `0` filas en `user`/`user_connector`/`connector_secret`
+con datos de prueba, `connector` sigue en `1` fila (el seed de T2, intacto).
+
+### Fuera de alcance (respetado, no tocado)
+
+- Impl real de KMS — documentada en el README (sección "Production seam"), no implementada.
+- Endpoints OAuth (`GET /connectors/notion/connect`/`callback`) — T7.
+- Descubrimiento (`listTopLevel`, `discoverSubjects`) — T8.
+- `apps/web` — no tocado.
+
+### Commit
+
+**No se commiteó nada.** `git log` sin cambios (`8b0d1cb` sigue siendo HEAD). Nuevo en el working tree:
+`packages/connector-core/src/env.ts`, `env.test.ts`, `secret-store.ts`, `secret-store.test.ts`,
+`.env.example`; modificado: `packages/connector-core/src/types.ts`, `types.test.ts`, `index.ts`,
+`package.json`, `README.md`.
+
+### Follow-ups para T7/T8
+
+- **T7** (OAuth callback de Notion) debe llamar `createDevSecretStore().put(userConnectorId, credentials)`
+  **después** de tener el `user_connector` ya insertado/upserteado (para tener el `userConnectorId` a
+  mano) — no antes. El `credentials_ref` devuelto es lo que se escribe en
+  `user_connector.credentials_ref`.
+- **T7/T8** (camino de refresh, cuando `Connector.refresh` devuelva credenciales nuevas para una conexión
+  existente): llamar `put(userConnectorId, nuevasCredenciales, refExistente)` — el `ref` existente viene de
+  `user_connector.credentials_ref` ya guardado; esto reutiliza la fila `connector_secret` en vez de crear
+  una segunda (que violaría `UNIQUE(user_connector_id)` de T4).
+- El env `.env.example` de `apps/api` (cuando exista, T7) va a necesitar heredar/repetir
+  `CONNECTOR_SECRET_KEY` si `apps/api` lee `process.env` directamente en vez de siempre pasar por
+  `createDevSecretStore()` sin overrides — a confirmar en T7.
+
+---
+
+## T7 — Notion OAuth: authorize URL + `exchangeCode` + endpoints connect/callback
+
+**Estado:** implementado, test-first, `bun test` (42 pass / 0 fail en todo `apps/api`, incluyendo lo
+preexistente) y `tsc --noEmit` en verde. **NO commiteado.** Primera tarea que toca `apps/api`.
+
+**Nota de continuidad:** esta tarea se retomó tras un corte de sesión por error de API (no relacionado al
+código). Al retomar, `client.ts`/`state.ts`/`env.ts` + sus tests ya estaban escritos y en verde (confirmado
+antes de seguir); lo que faltaba —los endpoints Hono, el montaje en `app.ts`, y sus tests— es lo que se
+completó en esta continuación.
+
+### Qué se hizo
+
+- **Nuevo** `apps/api/src/connectors/notion/env.ts` + `env.test.ts` — env fail-fast (Zod):
+  `NOTION_CONNECTOR_CLIENT_ID`, `NOTION_CONNECTOR_CLIENT_SECRET`, `NOTION_CONNECTOR_REDIRECT_URI`, y
+  `BETTER_AUTH_SECRET` (reusado, no un secreto nuevo — ver decisión de `state` abajo).
+- **Nuevo** `apps/api/src/connectors/notion/state.ts` + `state.test.ts` — firma/verificación HMAC-SHA256
+  del parámetro `state`, con tag de propósito para domain-separation del uso que better-auth hace de la
+  misma clave.
+- **Nuevo** `apps/api/src/connectors/notion/client.ts` + `client.test.ts` — `createNotionConnector(...)`:
+  impl parcial de `Connector` (T5) para Notion.
+- **Nuevo** `apps/api/src/connectors/notion/routes.ts` + `routes.test.ts` — los endpoints Hono
+  (`GET /connect`, `GET /callback`) bajo `requireAuth`. **Esto es lo que se agregó en esta continuación.**
+- **Editado** `apps/api/src/app.ts` — monta `notionConnectorRoutes` en `/api/connectors/notion`.
+- **Editado** `apps/api/package.json` — deps nuevas: `@ally/connector-core`, `drizzle-orm`, `zod`
+  (`drizzle-orm` se agregó recién en esta continuación, para el `eq(...)` que usan las actualizaciones de
+  `user_connector` dentro de la transacción).
+- **Editado** `apps/api/.env` / `.env.example` — vars nuevas: `NOTION_CONNECTOR_CLIENT_ID/SECRET/REDIRECT_URI`,
+  `CONNECTOR_SECRET_KEY` (necesaria porque `routes.ts` ahora crea un `SecretStore` real vía
+  `@ally/connector-core`, y esa validación de env corre apenas se importa `app.ts`, afectando a TODOS los
+  tests de `apps/api`, no solo a los de Notion).
+- **Editado** `packages/connector-core/src/secret-store.ts` — amendment de tipos menor (ver más abajo,
+  "Ajuste de tipos en connector-core") para poder pasar una transacción (`tx`) a `createDevSecretStore`.
+- **Editado** `packages/connector-core/README.md` — documenta ese ajuste de tipos.
+
+Ningún otro archivo tocado. Sin descubrimiento de materias (`listTopLevel`/`discoverSubjects`, T8), sin
+endpoints de lectura/desconexión (T9), sin `apps/web`.
+
+### Dónde vive la impl de Notion, y por qué
+
+`apps/api/src/connectors/notion/` — **no** en `packages/connector-core`. Sigue al pie la convención ya
+explícita en el CLAUDE.md raíz ("Organize `src/` by domain — e.g. `connectors/` (e.g. `notion/`)...") y la
+propia task doc T7 ("Lane: backend (`apps/api` + impl Notion)"). `connector-core` sigue siendo solo la
+abstracción reusable (interfaces T5 + `SecretStore` dev T6); la impl concreta de Notion —que sí necesita
+saber de HTTP/fetch, URLs de Notion, y (en `routes.ts`) de Hono/`requireAuth`— vive en el dominio de
+`apps/api` donde se monta, igual que `me.ts`/`health.ts`.
+
+### Endpoints y cómo se montaron
+
+```
+GET  /api/connectors/notion/connect    (bajo requireAuth) → 302 a la authorize URL de Notion
+GET  /api/connectors/notion/callback   (bajo requireAuth) → intercambia code, crea/actualiza user_connector + connector_secret
+```
+
+`apps/api/src/connectors/notion/routes.ts` exporta `notionConnectorRoutes`, un sub-app Hono con
+`.use("*", requireAuth)` seguido de `.get("/connect", ...).get("/callback", ...)` (métodos encadenados,
+mismo patrón que `me.ts`/`health.ts` — necesario para que la inferencia de tipos end-to-end no se rompa,
+per el skill `hono-bun`). `app.ts` lo monta con
+`.route("/api/connectors/notion", notionConnectorRoutes)`, en el mismo lugar donde se montan `/health` y
+`/me`. `env.ts`/`client.ts` se evalúan a nivel de módulo dentro de `routes.ts` (mismo patrón fail-fast que
+`@ally/auth`'s `auth.ts`): importar `app.ts` ya valida el env de Notion inmediatamente.
+
+**No se creó un `index.ts` separado de wiring.** Alternativa que consideré y descarté: una capa de
+"factory con dependencias inyectadas" (`createNotionConnectorRoutes({ connector, secretStoreFactory, db,
+... })`) para que los tests pudieran inyectar fakes. La descarté porque **no hacía falta**: la estrategia de
+test elegida (mockear `globalThis.fetch`, no el `Connector` ni el `SecretStore`) hace que el `routes.ts`
+"de producción" tal cual (sin DI) ya sea perfectamente testeable — ver la sección de testing abajo. Menos
+indirección, diff más chico, mismo patrón que `me.ts` (que tampoco tiene una capa de DI, solo importa `db`
+directo).
+
+### Orden transaccional elegido (user_connector ↔ connector_secret)
+
+El problema: `connector_secret.user_connector_id` es FK `NOT NULL` (T4) → el secreto no puede crearse
+antes de que exista su `user_connector`. Pero `user_connector.credentials_ref` también es `NOT NULL` (T3)
+→ una fila `user_connector` nueva necesita *algún* valor de `credentials_ref` antes de que el secreto
+exista y devuelva el ref real.
+
+**Solución (dentro de un único `db.transaction(async (tx) => {...})`):**
+1. `SELECT` de una fila `user_connector` **activa** existente para `(user_id, connector_id, workspace_id)`
+   `WHERE disconnected_at IS NULL` (la clave del índice único parcial de T3).
+2. **Si existe** (reconexión del mismo workspace sin haberlo desconectado antes — un caso real, no
+   especulativo: doble-click en connect, o re-autorizar sin disconnect): `secretStore.put(existing.id,
+   credentials, existing.credentialsRef)` — actualiza el secreto **in-place** (mismo `id`, mismo
+   `credentials_ref`), tal como diseñó T6. Luego `UPDATE user_connector SET workspace_name=...,
+   last_synced_at=now()`. Devuelve `existing.id`.
+3. **Si no existe:** `INSERT INTO user_connector (..., credentials_ref='secret://connector/pending', ...)
+   RETURNING id` (placeholder, nunca se lee/interpreta como un ref real en ningún otro lado) →
+   `secretStore.put(newId, credentials)` (sin `ref`, crea la fila `connector_secret` nueva) → `UPDATE
+   user_connector SET credentials_ref = <ref real>`. Devuelve `newId`.
+4. El `SecretStore` usado dentro de la transacción se construye con `createDevSecretStore({ db: tx })`
+   —no con el `db` del módulo— para que un fallo en `put` (o en cualquier paso) revierta **todo** junto: no
+   queda ni una fila `user_connector` huérfana con el placeholder, ni una fila `connector_secret` sin
+   `user_connector` que la referencie desde afuera de la transacción.
+
+`exchangeCode` (la llamada de red a Notion) se hace **antes** de abrir la transacción — no tiene sentido
+tener una transacción de Postgres abierta esperando una llamada HTTP externa.
+
+### Ajuste de tipos en connector-core (no es un cambio de interfaz)
+
+`AesGcmSecretStore`/`createDevSecretStore` tipaban su parámetro `db` como el `Database` completo de
+`@ally/db` (que incluye `$client`, la conexión `SQL` cruda). El `tx` que entrega
+`db.transaction(async (tx) => ...)` (drizzle-orm) es compatible con la query builder pero **no** tiene
+`$client` → no tipaba al pasarlo. Arreglado angostando el tipo a `type QueryClient = Pick<Database,
+"insert" | "update" | "delete" | "query">` (el subconjunto real que usa `secret-store.ts`), que sí satisfacen
+tanto `Database` como una transacción. **No** cambia la interfaz pública `SecretStore` ni ningún call site
+fuera de ese archivo — documentado en el README de `connector-core`.
+
+### Seguridad — D3 y no-leak del token
+
+- **D3 respetado:** ningún uso de `auth.api.getAccessToken` ni lectura/escritura de la tabla `account` de
+  better-auth en todo el módulo `connectors/notion/`. El flujo es 100% independiente del login.
+- **Token nunca en el body de respuesta:** el callback responde `{ status: "connected", userConnectorId }`
+  — nunca ecoa `credentials`. Verificado con un test que hace `res.text()` crudo (no solo `.json()`
+  parseado) y confirma que ni el `access_token` ni el `refresh_token` fake aparecen en ningún lado del
+  string completo de la respuesta.
+- **Token nunca en la DB en claro:** verificado leyendo la fila `connector_secret` real y confirmando que
+  `ciphertext` no contiene el token (mismo patrón de T6).
+- **Token nunca en un mensaje de error:** `client.ts`'s `exchangeCode` deliberadamente NO interpola el
+  body de la respuesta de error de Notion en el `Error` que lanza (solo el status code) — un body de
+  error, en principio, podría ecoar campos del request. Verificado en `client.test.ts`.
+
+### `state`: de dónde sale el secreto de firma
+
+**Reusa `BETTER_AUTH_SECRET`** (no se introduce un secreto nuevo). Justificación: (1) D3 es sobre no
+reusar el **token OAuth de login** ni la tabla `account` para datos del conector — firmar un nonce
+anti-CSRF propio del round-trip connect→callback es una preocupación completamente distinta, no toca
+tokens ni la tabla `account` en absoluto; (2) `BETTER_AUTH_SECRET` ya es un secreto generado de forma
+segura y provisto en todo entorno donde corre `apps/api` (es requerido por `@ally/auth` para poder
+importar `auth.ts` en absoluto); introducir un segundo secreto solo para esto sería aprovisionar/rotar algo
+nuevo sin necesidad real. Separación de dominio lograda con un **tag de propósito**
+(`"connectors:notion:state:v1"`) mezclado en el mensaje firmado, no con una clave distinta — así esta
+firma nunca puede confundirse con el uso que better-auth le da a la misma clave subyacente, aunque
+compartan el material de clave.
+
+`signState`/`verifyState` (`state.ts`): HMAC-SHA256, payload `{ userId, exp, nonce }` en base64url,
+formato `<payload>.<firma>`, ambos base64url (URL-safe sin encoding adicional). `verifyState` lanza
+`InvalidStateError` (clase dedicada, no un `Error` genérico) ante cualquier fallo — firma incorrecta,
+payload malformado, o expirado (TTL 10 minutos) — para que `routes.ts` pueda distinguir "esto es un state
+inválido → 400" de cualquier otro error inesperado (que sí debe propagarse como 500).
+
+### Manejo de `error=access_denied`
+
+Corta ANTES de validar `state`/`code` — no crea filas, no llama a Notion. Respuesta elegida:
+**`200` con `{ status: "cancelled", error }`** (no un 4xx): que el alumno rechace el consentimiento no es
+un error del servidor ni un error del cliente que llama al endpoint (better-auth/el propio flujo hizo su
+trabajo correctamente), es un resultado de negocio válido. Es una respuesta **placeholder** — no hay
+todavía una página de `apps/web` a la que redirigir; documentado como follow-up.
+
+### Test-first (rojo real confirmado)
+
+`routes.test.ts` se escribió antes que `routes.ts`; confirmado rojo real corriendo la suite contra el
+archivo inexistente (**404** en todos los casos, porque la ruta no estaba montada) antes de implementar.
+
+**Bug real encontrado y arreglado durante el primer verde de `routes.test.ts`:** los tests inicialmente
+fallaban con **401 reales de Notion** (no de mi mock) en los casos que sí esperaban usar la respuesta
+mockeada. Causa: `client.ts` capturaba `const fetchFn = params.fetchFn ?? fetch;` **una sola vez**, en el
+momento en que `routes.ts` construye el `connector` a nivel de módulo (al importar `app.ts`, antes de que
+cualquier test corra) — parchear `globalThis.fetch` **después** de ese momento no tenía efecto porque
+`exchangeCode` ya tenía cerrada sobre una referencia vieja de `fetch`. Arreglado resolviendo
+`params.fetchFn ?? globalThis.fetch` **dentro** de `exchangeCode`, en el momento de la llamada, no en la
+construcción del connector — así el monkey-patch de `globalThis.fetch` en `routes.test.ts` sí llega a
+afectar la llamada real. Documentado inline en `client.ts`.
+
+También encontrado y arreglado: dos errores de `tsc --noEmit` no atrapados por `bun test` solo (que no
+type-chequea) — el `typeof fetch` de Bun exige un método estático `preconnect` que un fake no tiene
+(arreglado con un tipo `FetchLike` más angosto en `client.ts`, y un cast `as unknown as typeof fetch` en el
+test que sí necesita asignar a `globalThis.fetch`), y el problema de `Database` vs `QueryClient` ya descrito
+arriba.
+
+### Estrategia de testing — qué se mockea y qué es real
+
+Solo la llamada HTTP a Notion (`POST /v1/oauth/token`) se mockea, vía monkey-patch de `globalThis.fetch`
+(`beforeEach`... en realidad `afterEach` restaura; cada test que necesita una respuesta específica llama
+`mockNotionTokenResponse(body, status)` antes de golpear el endpoint). Todo lo demás es real: Postgres
+real (mismo patrón que T3/T4/T6), sesión real (seed directo de `user` + `testUtils()` de better-auth para
+firmar una cookie válida, exactamente como `me.test.ts`), `AesGcmSecretStore` real (T6) escribiendo
+ciphertext real en `connector_secret` real.
+
+### Lista de casos de test — `routes.test.ts` (10 tests) + `client.test.ts` (8) + `state.test.ts` (7) +
+`env.test.ts` (6) = 31 nuevos (+ 11 preexistentes de `apps/api` = 42 total)
+
+**`routes.test.ts`:**
+1. `GET /connect` sin sesión → 401.
+2. `GET /connect` con sesión → 302, `Location` apunta a `api.notion.com/v1/oauth/authorize`, con
+   `owner=user`, `response_type=code`, y `state` presente.
+3. `GET /callback` sin sesión → 401.
+4. `error=access_denied` → 200 `{status:"cancelled",...}`, **cero filas** `user_connector` creadas.
+5. Falta `state` → 400.
+6. `state` malformado (no tiene la forma `payload.firma`) → 400.
+7. `state` firmado con un secreto distinto → 400.
+8. `state` firmado correctamente pero para **otro** `userId` (probado con un segundo usuario sembrado
+   real, no solo un userId inventado) → 400, y confirma **cero filas** para ese otro usuario.
+9. `code` válido → 200, crea `user_connector` + `connector_secret`; **el `res.text()` crudo no contiene
+   ni el access token ni el refresh token fake**; `credentials_ref` tiene la forma
+   `secret://connector/{uuid}`; el `connector_secret.ciphertext` tampoco contiene el token.
+10. Re-autorizar el mismo workspace activo dos veces → **1 sola fila** `user_connector` (workspace_name
+    actualizado al segundo valor) y **1 sola fila** `connector_secret` (no dos) — prueba el camino de
+    update-in-place end-to-end.
+11. Token exchange con status no-2xx → falla con status ≥400, **no** se crea ninguna fila nueva (conteo
+    antes/después idéntico) — la excepción de `exchangeCode` nunca llega a la transacción.
+
+**`client.test.ts`:** URL de authorize con los params correctos; `kind==="notion"`; `exchangeCode` manda
+Basic auth + `Notion-Version: 2026-03-11` + el body documentado exacto; mapea una respuesta válida a
+`ConnectorCredentials`; maneja `refresh_token` ausente; un status no-2xx lanza un error claro que **no**
+contiene el `clientSecret`; `refresh` lanza (stub); `listTopLevel` lanza mencionando T8 (stub).
+
+**`state.test.ts`:** roundtrip sign→verify; formato URL-safe; secreto incorrecto → `InvalidStateError`;
+payload alterado (userId cambiado post-firma) → `InvalidStateError`; state malformado → `InvalidStateError`;
+expirado (`ttlMs:-1`) → error con "expired"; dos states para el mismo userId no son idénticos (nonce).
+
+**`env.test.ts`:** happy path + fail-fast por cada var faltante + URL inválida para el redirect.
+
+### Resultado de `bun test`
+
+```
+cd apps/api
+bun run typecheck   → limpio
+bun test             → 42 pass / 0 fail / 101 expect() calls (8 archivos: los 4 preexistentes de T7/T8
+                       del auth pipeline + env.test.ts, state.test.ts, client.test.ts, routes.test.ts)
+```
+
+Corrido dos veces seguidas para confirmar idempotencia — mismo resultado ambas veces. Verificado por
+conteo directo en Postgres tras la suite: `0` filas `t7-%` en `user`, `0` en `user_connector`, `0` en
+`connector_secret` (todo limpiado vía `testCtx.test.deleteUser` + `ON DELETE CASCADE`).
+
+### Prerrequisito externo — NO bloqueó esta tarea
+
+Registrar la integración pública de Notion del conector (para tener `NOTION_CONNECTOR_CLIENT_ID/SECRET`
+reales) es responsabilidad del usuario y **no** se hizo acá — los tests mockean Notion por completo, así
+que T7 está implementada y testeada sin eso. **La E2E real (round-trip real contra `api.notion.com`,
+incluyendo el page-picker real) queda pendiente de ese registro** — hoy `apps/api/.env` tiene valores
+dummy (`dummy-connector-client-id`/`dummy-connector-client-secret`) para `NOTION_CONNECTOR_CLIENT_ID/SECRET`.
+
+### Sobre el directorio `docs/pipelines/2026-07-29-agentic-completion-flow/`
+
+**No lo creé yo.** Confirmado revisando el archivo: `00-architecture.md` se abre con "Autor:
+`software-architect`" y trata sobre "Flujo agéntico de completado de átomos: capa de orquestación" — un
+pipeline completamente distinto (orquestación de completado de átomos, LangGraph JS vs alternativas), sin
+relación con el conector de Notion. No toqué ni referencé ese directorio en ninguna tarea de este dev log.
+Parece ser la salida de una corrida de `software-architect` en otra sesión/agente en paralelo sobre este
+mismo repo.
+
+### Fuera de alcance (respetado, no tocado)
+
+- `listTopLevel`/`discoverSubjects` (descubrimiento de materias) — T8.
+- Endpoints de lectura (`/subjects/candidates`, `GET /api/connectors`) y desconexión (`DELETE`) — T9.
+- `apps/web` — no tocado.
+- Impl real de `refresh` (rotación de token) — decisión de producto abierta (arch §9, pregunta 5).
+
+### Commit
+
+**No se commiteó nada.** `git log` sin cambios (`8b0d1cb` sigue siendo HEAD). Nuevo en el working tree:
+todo `apps/api/src/connectors/`; modificado: `apps/api/app.ts`, `apps/api/package.json`,
+`apps/api/.env`/`.env.example`, `packages/connector-core/src/secret-store.ts`,
+`packages/connector-core/README.md`.
+
+### Follow-ups para T8/T9
+
+- **T8** (`listTopLevel`/`discoverSubjects`): reemplaza el stub de `client.ts`'s `listTopLevel` por la impl
+  real (Search paginado, throttle 3rps, 429/`Retry-After`). El resto de `client.ts` (authorize/exchangeCode)
+  no debería necesitar cambios.
+- **T9** (lectura/desconexión): puede reusar `notionConnectorId`/el patrón de resolución de
+  `connector` por `kind` ya establecido en `routes.ts`.
+- La respuesta `{status:"connected", userConnectorId}` del callback es un placeholder — cuando exista una
+  página de `apps/web` para completar el onboarding, esto probablemente se vuelve un `c.redirect(...)` a
+  esa página en vez de JSON. No documentado como decisión final, solo como nota de que hoy no hay adónde
+  redirigir.
+- Un `app.onError` centralizado (hono-bun skill, punto 7-9) no existe todavía en `app.ts` — el 500 que
+  produce hoy un fallo de `exchangeCode`/DB es el manejo default de Hono, no uno curado. Fuera de alcance
+  de T7 pero anotado como mejora cross-cutting razonable para cuando se toque `app.ts` de nuevo.

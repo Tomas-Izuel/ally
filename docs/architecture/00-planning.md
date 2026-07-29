@@ -7,6 +7,22 @@
 
 ---
 
+> ⚠ **Superseded por enmiendas Rev 3 (2026-07-14) — leer junto al changelog de [`01-data-model.md`](./01-data-model.md).**
+> Este planning es de 2026-07-12. Partes fueron **revisadas** y quedan **desactualizadas** respecto del
+> data-model Rev 3 (E1–E6). En particular, **no** tomar al pie de la letra:
+> - **P3 (jerarquía → árbol de roles + strategy engine): RETIRADO (E3).** Ya no hay `hierarchy_node` ni
+>   `node_role`. El descubrimiento de materias es determinístico (subject top-level = materia, E4); las notas
+>   del alumno son **evidencia plana** (`source` bajo `subject`, E2). Los `unit` vienen del **syllabus** (E1).
+> - **§6 flujos / §7 tareas** que mencionan `map_hierarchy`/`hierarchy_node`/`unit` como espejo del connector:
+>   reemplazados por `discover_subjects` + espejo plano de `source`. Ver §2/§3 del data-model Rev 3.
+> - **Write-back (§6 "Completar"):** es **APPEND batch por página** (E5), no rewrite in-place; anti-loop a nivel
+>   página. Ver §6 del data-model Rev 3.
+> - **D7 (umbral 95):** sigue en 95 pero hay una **decisión de producto ABIERTA** (§11 del data-model Rev 3).
+>
+> El resto del planning (D1–D6, embeddings en `chunk`, ledger de créditos, tenancy, jobs) sigue vigente.
+
+---
+
 ## 1. Contexto y objetivo
 
 Un alumno conecta un connector (Notion o Google Drive). ally mapea la jerarquía de sus apuntes,
