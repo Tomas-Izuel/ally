@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "bun run --hot src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "lint": "bun run scripts/check-layering.ts"
   },
   "dependencies": {
     "@ally/auth": "workspace:*",
