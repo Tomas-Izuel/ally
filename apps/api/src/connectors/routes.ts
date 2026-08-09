@@ -1,14 +1,15 @@
-import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 
 import { ConnectorSummary, SubjectCandidate, SubjectCandidatesResponse, SyncResult } from "@ally/contracts";
-import { db, schema } from "@ally/db";
 
 import { requireAuth, type AuthVariables } from "../middleware/require-auth";
+import {
+  disconnectConnector,
+  listConnections,
+  listSubjectCandidates,
+  syncConnectorSubjects,
+} from "./connectors.service";
 import { connectorDeps } from "./deps";
-import { disconnectConnector } from "./disconnect.service";
-import { findOwnedUserConnector } from "./ownership";
-import { syncConnectorSubjects } from "./sync.service";
 
 /**
  * Connector-agnostic endpoints (T9, arch §5.1) — mounted at `/api/connectors` by `app.ts`. Cut
@@ -29,29 +30,21 @@ import { syncConnectorSubjects } from "./sync.service";
  * instead of constructing its own separate Notion connector instance (that redundant construction
  * — a second `parseEnv`/`createNotionConnector` call living in this very file — is exactly what
  * `./notion/index.ts` + `./registry.ts` were introduced to remove).
+ *
+ * **ADR 04 §6/R5 (consolidated):** every handler below is thin — all four (sync, disconnect, and the
+ * two reads) call into the single connector-agnostic `./connectors.service.ts` and only map the
+ * returned domain object/rows to the wire contract (`.parse` + `c.json`). This router does **not**
+ * import `@ally/db`, `schema`, `drizzle-orm`, or `findOwnedUserConnector` — persistence and tenancy
+ * are entirely the service's concern. Ownership/tenancy failures are thrown as `NotFound` inside the
+ * service and bubble to the single `app.onError` (404); the route never branches on error type.
  */
 export const connectorsRoutes = new Hono<{ Variables: AuthVariables }>()
   .use("*", requireAuth)
   .get("/:userConnectorId/subjects/candidates", async (c) => {
-    const userId = c.get("userId");
-    const userConnectorId = c.req.param("userConnectorId");
-
-    // `requireActive: false` — a disconnected connection's previously-discovered candidates are
-    // still a valid read (subject rows aren't deleted on disconnect); unlike sync or this file's
-    // own DELETE below, "viewing candidates" isn't an operation on the live connection.
-    const userConnector = await findOwnedUserConnector({ userConnectorId, userId, requireActive: false });
-    if (!userConnector) {
-      return c.json({ error: "Not found" }, 404);
-    }
-
-    const rows = await db.query.subject.findMany({
-      where: (subjectTable, { and, eq: eqCol, isNull }) =>
-        and(
-          eqCol(subjectTable.userConnectorId, userConnectorId),
-          eqCol(subjectTable.imported, false),
-          isNull(subjectTable.deletedAt),
-        ),
-    });
+    const rows = await listSubjectCandidates(
+      { userConnectorId: c.req.param("userConnectorId"), userId: c.get("userId") },
+      connectorDeps,
+    );
 
     const candidates: SubjectCandidate[] = rows.map((row) =>
       SubjectCandidate.parse({
@@ -67,19 +60,7 @@ export const connectorsRoutes = new Hono<{ Variables: AuthVariables }>()
     return c.json(SubjectCandidatesResponse.parse({ candidates }), 200);
   })
   .get("/", async (c) => {
-    const userId = c.get("userId");
-
-    const rows = await db
-      .select({
-        id: schema.userConnector.id,
-        kind: schema.connector.kind,
-        workspaceName: schema.userConnector.workspaceName,
-        lastSyncedAt: schema.userConnector.lastSyncedAt,
-        disconnectedAt: schema.userConnector.disconnectedAt,
-      })
-      .from(schema.userConnector)
-      .innerJoin(schema.connector, eq(schema.userConnector.connectorId, schema.connector.id))
-      .where(eq(schema.userConnector.userId, userId));
+    const rows = await listConnections({ userId: c.get("userId") }, connectorDeps);
 
     // Bare array (T1's contract: GET /api/connectors is NOT wrapped, unlike
     // SubjectCandidatesResponse) — see packages/contracts/src/connector.ts's doc comment on
