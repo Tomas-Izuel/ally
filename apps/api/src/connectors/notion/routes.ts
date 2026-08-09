@@ -1,10 +1,8 @@
-import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 
-import { createDevSecretStore } from "@ally/connector-core";
-import { db, schema } from "@ally/db";
-
 import { requireAuth, type AuthVariables } from "../../middleware/require-auth";
+import { connectorDeps } from "../deps";
+import { connectNotion } from "./connect.service";
 import { env, notionConnector as connector } from "./index";
 import { InvalidStateError, signState, verifyState } from "./state";
 
@@ -77,80 +75,9 @@ export const notionConnectorRoutes = new Hono<{ Variables: AuthVariables }>()
       return c.json({ error: "Missing code" }, 400);
     }
 
-    const credentials = await connector.exchangeCode({
-      code: query.code,
-      redirectUri: env.NOTION_CONNECTOR_REDIRECT_URI,
-    });
-
-    const notionConnectorRow = await db.query.connector.findFirst({
-      where: (connectorTable, { eq: eqCol }) => eqCol(connectorTable.kind, "notion"),
-    });
-    if (!notionConnectorRow) {
-      // Not a user-facing 4xx: this is a deployment/seed problem (T2's seed didn't run), not
-      // something the caller did wrong.
-      throw new Error(
-        "[connectors/notion] connector catalog row for kind=notion is missing — run `pnpm --filter @ally/db db:seed`",
-      );
-    }
-
-    const workspaceId = credentials.workspaceId ?? null;
-
-    // Transactional create-or-reconnect (see the T7 dev log for the full reasoning):
-    // `connector_secret.user_connector_id` is a NOT NULL FK (T4), so a secret can't be created
-    // before its `user_connector` row exists, but `user_connector.credentials_ref` is also NOT
-    // NULL, so a brand-new row needs a placeholder ref until the real one comes back from
-    // `SecretStore.put`. Both the insert-or-update of `user_connector` and the `put` happen inside
-    // one `db.transaction` — if either step fails, nothing is left half-written (no orphaned
-    // placeholder row, no orphaned secret row).
-    const userConnectorId = await db.transaction(async (tx) => {
-      const existing = await tx.query.userConnector.findFirst({
-        where: (uc, { and: andCol, eq: eqCol, isNull: isNullCol }) =>
-          andCol(
-            eqCol(uc.userId, userId),
-            eqCol(uc.connectorId, notionConnectorRow.id),
-            workspaceId === null ? isNullCol(uc.workspaceId) : eqCol(uc.workspaceId, workspaceId),
-            isNullCol(uc.disconnectedAt),
-          ),
-      });
-
-      // Constructed against `tx`, not the module-level `db` — same connection/transaction as the
-      // user_connector read/write below, so a failure here rolls back everything together.
-      const secretStore = createDevSecretStore({ db: tx });
-
-      if (existing) {
-        // Re-authorizing an already-active (user, connector, workspace) — e.g. a double
-        // connect/callback, or the student re-granting consent without disconnecting first.
-        // Rotate the secret in place (same connector_secret row, same credentials_ref) rather than
-        // violating connector_secret's UNIQUE(user_connector_id) (T4) with a second row.
-        await secretStore.put(existing.id, credentials, existing.credentialsRef);
-        await tx
-          .update(schema.userConnector)
-          .set({ workspaceName: credentials.workspaceName ?? null, lastSyncedAt: new Date() })
-          .where(eq(schema.userConnector.id, existing.id));
-        return existing.id;
-      }
-
-      const inserted = await tx
-        .insert(schema.userConnector)
-        .values({
-          userId,
-          connectorId: notionConnectorRow.id,
-          credentialsRef: "secret://connector/pending",
-          workspaceId,
-          workspaceName: credentials.workspaceName ?? null,
-        })
-        .returning({ id: schema.userConnector.id });
-
-      const newUserConnectorId = inserted[0]!.id;
-      const ref = await secretStore.put(newUserConnectorId, credentials);
-
-      await tx
-        .update(schema.userConnector)
-        .set({ credentialsRef: ref })
-        .where(eq(schema.userConnector.id, newUserConnectorId));
-
-      return newUserConnectorId;
-    });
+    // Boundary checks done (state verified, code present) — the rest (exchange + transactional
+    // create-or-reconnect) is Hono-free domain work in `connectNotion` (ADR 04 §6/R4).
+    const { userConnectorId } = await connectNotion({ userId, code: query.code }, connectorDeps);
 
     return c.json({ status: "connected", userConnectorId }, 200);
   });
